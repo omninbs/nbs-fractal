@@ -7,7 +7,7 @@ use super::blocks::wire_state;
 use super::blocks::{Facing, WireConn, chain_block, inst_block, note_block, repeater, target};
 use super::compose::{EvenlyArrangedCombinator, WithFloorCombinator};
 use super::{Events, Layout};
-use crate::{BlockPos, BlockSize, BlockState, RedStoneTick, forward_layout};
+use crate::{BlockPos, BlockSize, BlockState, RedStoneTick, forward_layout, playable};
 use rsnbs::note::Tone;
 use std::{collections::HashSet, error::Error, fmt, num::NonZero};
 
@@ -87,7 +87,11 @@ impl ConveyorLayout {
         notes: I,
         repeater_coarse: Option<NonZero<RedStoneTick>>,
     ) -> Result<Self, ConveyorError> {
-        let mut events = Events::new(notes.into_iter().peekable(), RedStoneTick::MAX);
+        let notes = notes.into_iter().filter_map(|(tick, note)| {
+            let tone = note.into();
+            playable([tone]).next().map(|tone| (tick, tone))
+        });
+        let mut events = Events::new(notes.peekable(), RedStoneTick::MAX);
         let mut state = State::default();
         let row = Row::try_from_events(&mut events, &mut state, repeater_coarse, None, true)?;
         Ok(Self(row))
@@ -142,7 +146,6 @@ impl Row {
             coarse: repeater_coarse.map_or(4, |c| c.get().min(4)),
             strict: repeater_coarse.is_some_and(|c| c.get() <= 4),
             south_bound,
-            chord_placed: 0,
         };
         builder.build(max_cols.map_or(usize::MAX, NonZero::get))?;
         let pitch = BlockPos::new(0, 0, if south_bound { 1 } else { -1 });
@@ -258,6 +261,8 @@ pub struct State {
     pub z_odd: bool,
     /// Electrical state arriving at the next slice or turn.
     pub signal: Signal,
+    /// Notes already placed for the current tick's chord across rows.
+    pub chord_placed: usize,
 }
 
 /// Stateful emitter driving one bounded or unbounded conveyor row.
@@ -268,8 +273,6 @@ struct Builder<'a, I: Iterator> {
     coarse: RedStoneTick,
     strict: bool,
     south_bound: bool,
-    /// Notes already placed for the current tick's chord.
-    chord_placed: usize,
 }
 
 impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
@@ -333,7 +336,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             let notes = self.events.take_notes::<3>(count);
             self.push(Slice::SinkNotes { notes });
             self.state.signal = Signal::StrongBlock;
-            self.chord_placed += count;
+            self.state.chord_placed += count;
             return Ok(());
         }
 
@@ -344,8 +347,8 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
                 return Err(ConveyorError::ChordOverflow {
                     track: 0,
                     tick: self.events.tick(),
-                    notes: self.chord_placed + count,
-                    limit: self.chord_placed,
+                    notes: self.state.chord_placed + count,
+                    limit: self.state.chord_placed,
                 });
             }
             Signal::Idle | Signal::StrongBlock => {
@@ -355,7 +358,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
         let notes = self.events.take_notes::<2>(count);
         self.push(Slice::WireNotes { notes });
         self.state.signal = Signal::Wire(next_power);
-        self.chord_placed += count.min(2);
+        self.state.chord_placed += count.min(2);
         Ok(())
     }
 
@@ -411,7 +414,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             south_bound: self.south_bound,
         });
         self.state.signal = Signal::Repeater;
-        self.chord_placed = 0;
+        self.state.chord_placed = 0;
     }
 
     /// Chooses an even loop length `L >= 4` and delay `<= wait` if a conveyor
@@ -493,7 +496,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             south_bound,
         });
         self.state.signal = Signal::Wire(14);
-        self.chord_placed = usize::from(note.is_some());
+        self.state.chord_placed = usize::from(note.is_some());
     }
 }
 

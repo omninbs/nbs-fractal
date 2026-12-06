@@ -801,4 +801,154 @@ fn chord_overflow_returns_clear_track_and_tick_error() {
     let half_a: Vec<_> = (0..16).map(|i| (0, tone(i))).collect();
     let half_b: Vec<_> = (16..31).map(|i| (0, tone(i))).collect();
     assert!(MultiConveyorLayout::try_new([(half_a, None), (half_b, None)], false).is_ok());
+
+    // Bounded multi-row (max_cols = 2): 31-note overflow must report 31/30, not 1/0.
+    let err_31: Vec<_> = (0..31).map(|i| (0, tone(i))).collect();
+    let mut events = Events::new(err_31.into_iter().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let mut overflow = None;
+    while events.pending().is_some() {
+        match Row::try_from_events(&mut events, &mut state, None, NonZero::new(2), true) {
+            Ok(_) => {}
+            Err(err) => {
+                overflow = Some(err);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        overflow,
+        Some(ConveyorError::ChordOverflow {
+            track: 0,
+            tick: 0,
+            notes: 31,
+            limit: 30,
+        })
+    );
+}
+
+#[test]
+fn filters_out_of_range_keys_and_custom_instruments() {
+    // 30 playable notes + 1 out-of-range key (key 0 < F#3) must succeed with 30 note blocks.
+    let mut mixed: Vec<_> = (0..30).map(|i| (0, tone(i))).collect();
+    mixed.push((
+        0,
+        Tone {
+            instrument: Instrument::Harp,
+            key: Key::try_from(0).unwrap(),
+        },
+    ));
+    let layout = ConveyorLayout::try_new(mixed, None).unwrap();
+    let nb_count = layout
+        .size()
+        .cartesian_positions()
+        .filter_map(|p| layout.get_block(p))
+        .filter(|b| b.name.as_ref() == "minecraft:note_block")
+        .count();
+    assert_eq!(nb_count, 30);
+
+    // A custom instrument must be filtered out rather than emitting invalid instrument=custom.
+    let custom = vec![(
+        0,
+        Tone {
+            instrument: Instrument::Custom(0),
+            key: Key::try_from(45).unwrap(),
+        },
+    )];
+    let empty = ConveyorLayout::try_new(custom, None).unwrap();
+    assert_eq!(empty.size().x, 0);
+}
+
+#[test]
+fn dense_short_delay_stacking_and_multi_row_overflow_counts() {
+    // 1) Dense 1rt/2rt chords up to 30 notes with interleaved OOR + custom notes:
+    //    pure unplayable ticks must not drift timing, and 3 valid + 1 OOR stays 1-col SinkNotes.
+    let mut notes = Vec::new();
+    for c in 0..3 {
+        notes.push((0, tone(c)));
+    }
+    notes.push((
+        0,
+        Tone {
+            instrument: Instrument::Harp,
+            key: Key::try_from(32).unwrap(), // OOR
+        },
+    ));
+    notes.push((
+        1,
+        Tone {
+            instrument: Instrument::Custom(0),
+            key: Key::try_from(45).unwrap(), // pure custom tick
+        },
+    ));
+    for c in 0..30 {
+        notes.push((2, tone(c)));
+    }
+    notes.push((
+        2,
+        Tone {
+            instrument: Instrument::Harp,
+            key: Key::try_from(87).unwrap(), // OOR on 30-note chord
+        },
+    ));
+    for c in 0..30 {
+        notes.push((3, tone(c))); // back-to-back 30-note chord 1rt later!
+    }
+    let layout = ConveyorLayout::try_new(notes, NonZero::new(4)).unwrap();
+    let nb_count = layout
+        .size()
+        .cartesian_positions()
+        .filter_map(|p| layout.get_block(p))
+        .filter(|b| b.name.as_ref() == "minecraft:note_block")
+        .count();
+    assert_eq!(nb_count, 63);
+
+    // 2) Multi-row bounded (max_cols = 2, 3, 5) after dense short delays:
+    //    31-note chord at tick 5 must always report 31/30; 28-note chord after Exit reports 28/27.
+    let mut dense_31 = vec![(0, tone(0)), (1, tone(1)), (2, tone(2)), (4, tone(3))];
+    dense_31.extend((0..31).map(|i| (5, tone(i))));
+    for width in [2usize, 3, 5] {
+        let mut events = Events::new(dense_31.iter().copied().peekable(), RedStoneTick::MAX);
+        let mut state = State::default();
+        let mut err = None;
+        while events.pending().is_some() {
+            if let Err(e) =
+                Row::try_from_events(&mut events, &mut state, None, NonZero::new(width), true)
+            {
+                err = Some(e);
+                break;
+            }
+        }
+        assert_eq!(
+            err,
+            Some(ConveyorError::ChordOverflow {
+                track: 0,
+                tick: 5,
+                notes: 31,
+                limit: 30,
+            })
+        );
+    }
+
+    // 28-note chord right after a 24rt Conveyor loop across max_cols = 7 -> must report 28/27.
+    let mut post_exit_28 = vec![(0, tone(0))];
+    post_exit_28.extend((0..28).map(|i| (24, tone(i))));
+    let mut events = Events::new(post_exit_28.into_iter().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let mut err = None;
+    while events.pending().is_some() {
+        if let Err(e) = Row::try_from_events(&mut events, &mut state, None, NonZero::new(7), true) {
+            err = Some(e);
+            break;
+        }
+    }
+    assert_eq!(
+        err,
+        Some(ConveyorError::ChordOverflow {
+            track: 0,
+            tick: 24,
+            notes: 28,
+            limit: 27,
+        })
+    );
 }
