@@ -296,6 +296,11 @@ mod events {
             (!self.cache.is_empty()).then_some((self.wait, self.cache.len()))
         }
 
+        /// Tick of the cached group, or the last group read once the stream ends.
+        pub fn tick(&self) -> RedStoneTick {
+            self.last
+        }
+
         /// Whether any group is still to read.
         pub fn has_next_group(&mut self) -> bool {
             self.notes.peek().is_some()

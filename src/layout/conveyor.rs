@@ -9,7 +9,7 @@ use super::compose::{EvenlyArrangedCombinator, WithFloorCombinator};
 use super::{Events, Layout};
 use crate::{BlockPos, BlockSize, BlockState, RedStoneTick, forward_layout};
 use rsnbs::note::Tone;
-use std::{collections::HashSet, num::NonZero};
+use std::{collections::HashSet, error::Error, fmt, num::NonZero};
 
 // Shell: MultiConveyorLayout
 //
@@ -21,18 +21,40 @@ pub struct MultiConveyorLayout(EvenlyArrangedCombinator<WithFloorCombinator<Conv
 impl MultiConveyorLayout {
     /// Creates a multi-track conveyor layout from redstone note groups, one
     /// [`ConveyorLayout`] line per group.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any track exceeds the 15-block 0-tick wire limit; use
+    /// [`try_new`](Self::try_new) to handle overflow as an error.
     pub fn new<Trks, Trk, T>(tracks: Trks, full_floor: bool) -> Self
     where
         Trks: IntoIterator<Item = (Trk, Option<NonZero<RedStoneTick>>)>,
         Trk: IntoIterator<Item = (RedStoneTick, T)>,
         T: Into<Tone>,
     {
-        let layers = tracks.into_iter().map(|(notes, coarse)| {
-            let line = ConveyorLayout::new(notes, coarse);
-            WithFloorCombinator::new(line, full_floor)
-        });
+        Self::try_new(tracks, full_floor).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Creates a multi-track conveyor layout, returning [`ConveyorError`] with
+    /// the offending track index and tick if any chord exceeds the redstone
+    /// signal limit.
+    pub fn try_new<Trks, Trk, T>(tracks: Trks, full_floor: bool) -> Result<Self, ConveyorError>
+    where
+        Trks: IntoIterator<Item = (Trk, Option<NonZero<RedStoneTick>>)>,
+        Trk: IntoIterator<Item = (RedStoneTick, T)>,
+        T: Into<Tone>,
+    {
+        let layers = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(track, (notes, coarse))| {
+                let line =
+                    ConveyorLayout::try_new(notes, coarse).map_err(|err| err.with_track(track))?;
+                Ok(WithFloorCombinator::new(line, full_floor))
+            })
+            .collect::<Result<Vec<_>, ConveyorError>>()?;
         let layout = EvenlyArrangedCombinator::new(layers, BlockPos::new(0, 4, 0));
-        Self(layout)
+        Ok(Self(layout))
     }
 }
 
@@ -47,14 +69,28 @@ pub struct ConveyorLayout(Row);
 
 impl ConveyorLayout {
     /// Builds one track's single-row conveyor line from its note stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a chord exceeds the 15-block 0-tick wire limit; use
+    /// [`try_new`](Self::try_new) to handle overflow as an error.
     pub fn new<I: IntoIterator<Item = (RedStoneTick, T)>, T: Into<Tone>>(
         notes: I,
         repeater_coarse: Option<NonZero<RedStoneTick>>,
     ) -> Self {
+        Self::try_new(notes, repeater_coarse).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Builds one track's single-row conveyor line, returning [`ConveyorError`]
+    /// if a chord exceeds the 15-block 0-tick redstone signal limit.
+    pub fn try_new<I: IntoIterator<Item = (RedStoneTick, T)>, T: Into<Tone>>(
+        notes: I,
+        repeater_coarse: Option<NonZero<RedStoneTick>>,
+    ) -> Result<Self, ConveyorError> {
         let mut events = Events::new(notes.into_iter().peekable(), RedStoneTick::MAX);
         let mut state = State::default();
-        let row = Row::from_events(&mut events, &mut state, repeater_coarse, None, true);
-        Self(row)
+        let row = Row::try_from_events(&mut events, &mut state, repeater_coarse, None, true)?;
+        Ok(Self(row))
     }
 }
 
@@ -74,6 +110,11 @@ pub struct Row {
 impl Row {
     /// Draws up to `max_cols` slices from `events`, updating `state` in place
     /// for the next row.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a chord exceeds the 15-block 0-tick wire limit; use
+    /// [`try_from_events`](Self::try_from_events) to handle overflow as an error.
     pub fn from_events<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>>(
         events: &mut Events<I>,
         state: &mut State,
@@ -81,6 +122,19 @@ impl Row {
         max_cols: Option<NonZero<usize>>,
         south_bound: bool,
     ) -> Self {
+        Self::try_from_events(events, state, repeater_coarse, max_cols, south_bound)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Draws up to `max_cols` slices from `events`, updating `state` in place
+    /// and returning [`ConveyorError`] if a chord exceeds the 15-block wire limit.
+    pub fn try_from_events<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>>(
+        events: &mut Events<I>,
+        state: &mut State,
+        repeater_coarse: Option<NonZero<RedStoneTick>>,
+        max_cols: Option<NonZero<usize>>,
+        south_bound: bool,
+    ) -> Result<Self, ConveyorError> {
         let mut builder = Builder {
             slices: Vec::new(),
             events,
@@ -88,13 +142,14 @@ impl Row {
             coarse: repeater_coarse.map_or(4, |c| c.get().min(4)),
             strict: repeater_coarse.is_some_and(|c| c.get() <= 4),
             south_bound,
+            chord_placed: 0,
         };
-        builder.build(max_cols.map_or(usize::MAX, NonZero::get));
+        builder.build(max_cols.map_or(usize::MAX, NonZero::get))?;
         let pitch = BlockPos::new(0, 0, if south_bound { 1 } else { -1 });
-        Self {
+        Ok(Self {
             slices: EvenlyArrangedCombinator::new(builder.slices, pitch),
             south_bound,
-        }
+        })
     }
 
     /// The slices stored in this row, in travel order.
@@ -120,9 +175,62 @@ impl Row {
 
 forward_layout!(Row, slices);
 
-// State machine: State, Signal & Builder
+// State machine: ConveyorError, State, Signal & Builder
 //
 // ++++++++++++============++++++++++++============++++++++++++============
+
+/// Error returned when a note stream exceeds the conveyor layout's physical
+/// redstone limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConveyorError {
+    /// A single redstone tick holds more simultaneous notes than one 15-block
+    /// `y = 2` redstone wire can reach.
+    ChordOverflow {
+        /// Zero-based index of the overflowing track (`0` for a single track).
+        track: usize,
+        /// Redstone tick of the overflowing chord.
+        tick: RedStoneTick,
+        /// Total simultaneous notes at `tick`.
+        notes: usize,
+        /// Maximum simultaneous notes reachable from the preceding signal state.
+        limit: usize,
+    },
+}
+
+impl ConveyorError {
+    /// Attaches the zero-based `track` index to this error.
+    fn with_track(self, track: usize) -> Self {
+        match self {
+            Self::ChordOverflow {
+                tick, notes, limit, ..
+            } => Self::ChordOverflow {
+                track,
+                tick,
+                notes,
+                limit,
+            },
+        }
+    }
+}
+
+impl fmt::Display for ConveyorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::ChordOverflow {
+                track,
+                tick,
+                notes,
+                limit,
+            } => write!(
+                f,
+                "track {}, redstone tick {tick}: chord has {notes} simultaneous notes, exceeding the {limit}-note redstone signal limit (split across tracks with blank layers and -b)",
+                track + 1
+            ),
+        }
+    }
+}
+
+impl Error for ConveyorError {}
 
 /// Electrical output state left by the previous slice for the next slice or
 /// multi-row turn.
@@ -160,18 +268,20 @@ struct Builder<'a, I: Iterator> {
     coarse: RedStoneTick,
     strict: bool,
     south_bound: bool,
+    /// Notes already placed for the current tick's chord.
+    chord_placed: usize,
 }
 
 impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
     /// Consumes events into slices until `events` drains or `limit` is reached.
-    fn build(&mut self, limit: usize) {
+    fn build(&mut self, limit: usize) -> Result<(), ConveyorError> {
         while self.slices.len() < limit {
             let Some((wait, count)) = self.events.pending() else {
                 break;
             };
             let rem_cols = limit - self.slices.len();
             match wait {
-                0 => self.step_notes(count, rem_cols),
+                0 => self.step_notes(count, rem_cols)?,
                 wait => self.step_wait(wait, rem_cols),
             }
         }
@@ -180,6 +290,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
         {
             *next_wire = true;
         }
+        Ok(())
     }
 
     /// Pushes one slice, patching a preceding `Exit`'s forward wire if needed.
@@ -200,7 +311,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
     }
 
     /// Emits one note-bearing slice or folds the chord tail into a loop entry.
-    fn step_notes(&mut self, count: usize, rem_cols: usize) {
+    fn step_notes(&mut self, count: usize, rem_cols: usize) -> Result<(), ConveyorError> {
         let next_wait = self.events.next_wait();
         let direct_entry = self.state.signal == Signal::Repeater && count == 1;
         let wire_entry = matches!(self.state.signal, Signal::Wire(p) if p >= 3) && count == 1;
@@ -211,7 +322,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
         {
             let note = Some(self.events.take_note());
             self.emit_loop(note, !direct_entry, len, delay);
-            return;
+            return Ok(());
         }
 
         let wants_loop_next = next_wait.is_some_and(|wait| {
@@ -222,14 +333,20 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             let notes = self.events.take_notes::<3>(count);
             self.push(Slice::SinkNotes { notes });
             self.state.signal = Signal::StrongBlock;
-            return;
+            self.chord_placed += count;
+            return Ok(());
         }
 
         let next_power = match self.state.signal {
             Signal::Repeater => 15,
             Signal::Wire(p) if p > 1 => p - 1,
             Signal::Wire(_) => {
-                panic!("conveyor 0-tick wire exceeded 15-block signal strength limit")
+                return Err(ConveyorError::ChordOverflow {
+                    track: 0,
+                    tick: self.events.tick(),
+                    notes: self.chord_placed + count,
+                    limit: self.chord_placed,
+                });
             }
             Signal::Idle | Signal::StrongBlock => {
                 unreachable!("wire notes require a preceding repeater or wire")
@@ -238,6 +355,8 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
         let notes = self.events.take_notes::<2>(count);
         self.push(Slice::WireNotes { notes });
         self.state.signal = Signal::Wire(next_power);
+        self.chord_placed += count.min(2);
+        Ok(())
     }
 
     /// Emits either a conveyor loop (with an optional prefix repeater when that
@@ -292,6 +411,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             south_bound: self.south_bound,
         });
         self.state.signal = Signal::Repeater;
+        self.chord_placed = 0;
     }
 
     /// Chooses an even loop length `L >= 4` and delay `<= wait` if a conveyor
@@ -373,6 +493,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             south_bound,
         });
         self.state.signal = Signal::Wire(14);
+        self.chord_placed = usize::from(note.is_some());
     }
 }
 

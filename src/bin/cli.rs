@@ -145,7 +145,13 @@ impl Conveyor {
         let tracks = groups
             .into_iter()
             .flat_map(|group| group_lines(group, tempo, self.halves, coarse));
-        let layout = MultiConveyorLayout::new(tracks, self.full_floor);
+        let layout = match MultiConveyorLayout::try_new(tracks, self.full_floor) {
+            Ok(layout) => layout,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                std::process::exit(1);
+            }
+        };
         let description = format!("Conveyor from {}", self.input);
         write_schematic(layout, Floor::None, description, &self.output);
     }

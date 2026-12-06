@@ -5,7 +5,7 @@
 use litematica::model::document::Document;
 use litematica::task::decompress::gzip_with_limit;
 use nbs_fractal::layout::compact::CompactLayout;
-use nbs_fractal::layout::conveyor::{ConveyorLayout, MultiConveyorLayout, Row};
+use nbs_fractal::layout::conveyor::{ConveyorError, ConveyorLayout, MultiConveyorLayout, Row};
 use nbs_fractal::layout::conveyor::{Signal, Slice, State};
 use nbs_fractal::layout::{Events, Layout, Metadata};
 use nbs_fractal::{BlockPos, BlockState, RedStoneTick};
@@ -742,4 +742,63 @@ fn pseudo_random_song_stress_and_sparse_density_win() {
         conv_96.size().z,
         comp_96.size().z
     );
+}
+
+#[test]
+fn chord_overflow_returns_clear_track_and_tick_error() {
+    // 30 simultaneous notes after a repeater fit the 15-block wire limit exactly.
+    let ok_30: Vec<_> = (0..30).map(|i| (0, tone(i))).collect();
+    assert!(ConveyorLayout::try_new(ok_30, None).is_ok());
+
+    // 31 simultaneous notes on track 1 at tick 0 must return ChordOverflow, not panic.
+    let err_31: Vec<_> = (0..31).map(|i| (0, tone(i))).collect();
+    let err = ConveyorLayout::try_new(err_31, None).err().unwrap();
+    assert_eq!(
+        err,
+        ConveyorError::ChordOverflow {
+            track: 0,
+            tick: 0,
+            notes: 31,
+            limit: 30,
+        }
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("track 1") && msg.contains("tick 0") && msg.contains("31"));
+
+    // Multi-track: track 2 overflowing at tick 12 with 32 notes reports track=1, tick=12.
+    let trk1 = vec![(0, tone(0)), (12, tone(1))];
+    let trk2: Vec<_> = (0..32).map(|i| (12, tone(i))).collect();
+    let err = MultiConveyorLayout::try_new([(trk1, None), (trk2, None)], false)
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        ConveyorError::ChordOverflow {
+            track: 1,
+            tick: 12,
+            notes: 32,
+            limit: 30,
+        }
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("track 2") && msg.contains("tick 12") && msg.contains("32"));
+
+    // Post-Exit wire starts at strength 14 -> max 27 notes (1 on Exit + 13*2 on WireNotes).
+    let mut after_exit = vec![(0, tone(0))];
+    after_exit.extend((0..28).map(|i| (30, tone(i))));
+    let err = ConveyorLayout::try_new(after_exit, None).err().unwrap();
+    assert_eq!(
+        err,
+        ConveyorError::ChordOverflow {
+            track: 0,
+            tick: 30,
+            notes: 28,
+            limit: 27,
+        }
+    );
+
+    // Splitting 31 notes into 16 + 15 across two tracks succeeds cleanly.
+    let half_a: Vec<_> = (0..16).map(|i| (0, tone(i))).collect();
+    let half_b: Vec<_> = (16..31).map(|i| (0, tone(i))).collect();
+    assert!(MultiConveyorLayout::try_new([(half_a, None), (half_b, None)], false).is_ok());
 }
