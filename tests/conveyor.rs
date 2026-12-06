@@ -1,0 +1,745 @@
+//! Integration tests for the Conveyor layout: timing conservation, global
+//! parity isolation, coarse chained-repeater priority, palette completeness,
+//! schematic round-trip, and bounded row continuation.
+
+use litematica::model::document::Document;
+use litematica::task::decompress::gzip_with_limit;
+use nbs_fractal::layout::compact::CompactLayout;
+use nbs_fractal::layout::conveyor::{ConveyorLayout, MultiConveyorLayout, Row};
+use nbs_fractal::layout::conveyor::{Signal, Slice, State};
+use nbs_fractal::layout::{Events, Layout, Metadata};
+use nbs_fractal::{BlockPos, BlockState, RedStoneTick};
+use rsnbs::note::{Instrument, Key, Tone};
+use std::collections::{BTreeMap, HashSet};
+use std::num::NonZero;
+
+fn tone(offset: u8) -> Tone {
+    Tone {
+        instrument: Instrument::Harp,
+        key: Key::try_from(33 + (offset % 25)).unwrap(),
+    }
+}
+
+/// Simulates a conveyor row's slice sequence, verifying timing, note multiset,
+/// parity contract, signal strength, and chained-repeater priority rules.
+fn verify_row(
+    row: &Row,
+    expected: &[(RedStoneTick, Tone)],
+    coarse: Option<NonZero<RedStoneTick>>,
+    start_z_odd: bool,
+) {
+    let slices = row.slices();
+    let max_rep = coarse.map_or(4, |c| c.get().min(4));
+    let strict = coarse.is_some_and(|c| c.get() <= 4);
+
+    // 1. Check palette completeness & global parity contract on actual blocks
+    let mut palette = HashSet::new();
+    row.block_palette(&mut palette);
+    let size = row.size();
+    let z_shift = if row.south_bound() {
+        usize::from(start_z_odd)
+    } else {
+        // For northbound rows, slice 0 sits at z = slices.len() - 1
+        let top_parity = (slices.len().saturating_sub(1)) % 2;
+        usize::from(start_z_odd) ^ top_parity
+    };
+    for pos in size.cartesian_positions() {
+        if let Some(block) = row.get_block(pos) {
+            if block != BlockState::AIR {
+                assert!(
+                    palette.contains(&block),
+                    "block {:?} at {:?} missing from block_palette",
+                    block,
+                    pos
+                );
+            }
+            if pos.y == 1 && block.name.as_ref() == "minecraft:redstone_wire" {
+                let world_z_odd = ((pos.z as usize) + z_shift) % 2 == 1;
+                if pos.x == 0 {
+                    assert!(
+                        !world_z_odd,
+                        "x=0 wire at {:?} violated even-z parity contract",
+                        pos
+                    );
+                } else if pos.x == 2 {
+                    assert!(
+                        world_z_odd,
+                        "x=2 wire at {:?} violated odd-z parity contract",
+                        pos
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Trace electrical timing, notes, signal strength, and coarse priority
+    let mut tick: RedStoneTick = 0; // first Repeater(1) shifts tick=0 -> 1
+    let mut played: BTreeMap<RedStoneTick, Vec<Tone>> = BTreeMap::new();
+    let mut i = 0;
+    let mut prev_repeater = false;
+    let mut signal: i32 = 0;
+
+    while i < slices.len() {
+        match slices[i] {
+            Slice::Repeater { delay, .. } => {
+                assert!((1..=max_rep).contains(&delay), "invalid delay {delay}");
+                if strict && max_rep == 1 {
+                    assert!(!prev_repeater, "coarse=1 must not chain two repeaters");
+                }
+                let next_is_rep = matches!(slices.get(i + 1), Some(Slice::Repeater { .. }));
+                if strict && prev_repeater && !next_is_rep {
+                    assert!(
+                        delay < max_rep,
+                        "terminal chained repeater delay {delay} must be < {max_rep}"
+                    );
+                }
+                tick += delay;
+                prev_repeater = true;
+                signal = 16;
+                i += 1;
+            }
+            Slice::SinkNotes { notes } => {
+                for t in notes.into_iter().flatten() {
+                    played.entry(tick).or_default().push(t);
+                }
+                prev_repeater = false;
+                signal = 0;
+                i += 1;
+            }
+            Slice::WireNotes { notes } => {
+                signal -= 1;
+                assert!(signal >= 1, "y=2 wire signal died at slice {i}");
+                for t in notes.into_iter().flatten() {
+                    played.entry(tick).or_default().push(t);
+                }
+                prev_repeater = false;
+                i += 1;
+            }
+            Slice::Entry {
+                note,
+                entry_east,
+                prev_wire,
+                ..
+            } => {
+                if prev_wire {
+                    assert!(signal >= 3, "drop-down wire died at slice {i}");
+                } else {
+                    assert!(prev_repeater, "no-wire Entry must follow a Repeater");
+                }
+                if let Some(t) = note {
+                    played.entry(tick).or_default().push(t);
+                }
+                let Slice::LoopNear {
+                    entry_delay,
+                    entry_east: ne,
+                    ..
+                } = slices[i + 1]
+                else {
+                    panic!("Entry must be followed by LoopNear");
+                };
+                assert_eq!(ne, entry_east);
+
+                let mut entry_lane = vec![entry_delay];
+                let mut center_rev = Vec::new();
+                let mut exit_lane = Vec::new();
+                let mut j = i + 2;
+                while let Slice::LoopMid {
+                    entry_lane: el,
+                    center_delay: cd,
+                    exit_lane: xl,
+                    entry_east: me,
+                    ..
+                } = slices[j]
+                {
+                    assert_eq!(me, entry_east);
+                    entry_lane.push(el);
+                    center_rev.push(cd);
+                    exit_lane.push(xl);
+                    j += 1;
+                }
+                let Slice::LoopFar {
+                    exit_delay,
+                    entry_east: fe,
+                    ..
+                } = slices[j]
+                else {
+                    panic!("LoopMid must be followed by LoopFar");
+                };
+                assert_eq!(fe, entry_east);
+                exit_lane.push(exit_delay);
+
+                let loop_len = j - i; // Near + Mids + Far
+                assert!(
+                    loop_len >= 4 && loop_len % 2 == 0,
+                    "loop len {loop_len} not even >= 4"
+                );
+
+                // Validate priority rules inside all three lanes
+                let check_lane = |lane: &[RedStoneTick]| {
+                    for (idx, &d) in lane.iter().enumerate() {
+                        assert!(d <= max_rep, "lane delay {d} exceeds {max_rep}");
+                        if d > 0 && strict {
+                            let prev_rep = idx > 0 && lane[idx - 1] > 0;
+                            let next_non_diode = idx + 1 == lane.len() || lane[idx + 1] == 0;
+                            if prev_rep && next_non_diode {
+                                assert!(
+                                    d < max_rep,
+                                    "chained lane repeater {d} must be < {max_rep}"
+                                );
+                            }
+                        }
+                    }
+                };
+                let center_flow: Vec<_> = center_rev.into_iter().rev().collect();
+                check_lane(&entry_lane);
+                check_lane(&center_flow);
+                check_lane(&exit_lane);
+                assert!(center_flow.iter().all(|&d| d > 0));
+
+                let loop_delay: RedStoneTick = entry_lane.iter().sum::<RedStoneTick>()
+                    + center_flow.iter().sum::<RedStoneTick>()
+                    + exit_lane.iter().sum::<RedStoneTick>();
+                tick += loop_delay;
+
+                let Slice::Exit {
+                    note,
+                    entry_east: xe,
+                    ..
+                } = slices[j + 1]
+                else {
+                    panic!("LoopFar must be followed by Exit");
+                };
+                assert_eq!(xe, entry_east);
+                if let Some(t) = note {
+                    played.entry(tick).or_default().push(t);
+                }
+                prev_repeater = false;
+                signal = 14;
+                i = j + 2;
+            }
+            other => panic!(
+                "unexpected standalone slice at {i}: {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
+
+    // Compare expected (shifted by +1 from initial RedStoneTick::MAX) vs played
+    let mut want: BTreeMap<RedStoneTick, Vec<Tone>> = BTreeMap::new();
+    for &(t, n) in expected {
+        want.entry(t + 1).or_default().push(n);
+    }
+    assert_eq!(played.len(), want.len(), "tick count mismatch");
+    for (t, mut got_notes) in played {
+        let mut exp_notes = want.remove(&t).expect("unexpected tick");
+        got_notes.sort_by_key(|n| (n.key.minecraft_note(), format!("{:?}", n.instrument)));
+        exp_notes.sort_by_key(|n| (n.key.minecraft_note(), format!("{:?}", n.instrument)));
+        assert_eq!(got_notes, exp_notes, "notes mismatch at tick {t}");
+    }
+}
+
+#[test]
+fn short_and_long_delays_across_coarse_modes() {
+    let mut notes = Vec::new();
+    let mut t = 0u32;
+    let gaps = [
+        1, 2, 3, 4, 5, 7, 8, 11, 12, 16, 17, 18, 20, 21, 24, 25, 29, 32, 33, 45, 56, 57, 80, 95,
+    ];
+    for (idx, &gap) in gaps.iter().enumerate() {
+        let chord = (idx % 6) + 1;
+        for c in 0..chord {
+            notes.push((t, tone((idx + c) as u8)));
+        }
+        t += gap;
+    }
+    notes.push((t, tone(0)));
+
+    for coarse in [
+        None,
+        NonZero::new(1),
+        NonZero::new(2),
+        NonZero::new(3),
+        NonZero::new(4),
+    ] {
+        for south_bound in [true, false] {
+            let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+            let mut state = State::default();
+            let row = Row::from_events(&mut events, &mut state, coarse, None, south_bound);
+            verify_row(&row, &notes, coarse, false);
+        }
+    }
+}
+
+#[test]
+fn matches_conveyor_litematic_32rt_loop_geometry() {
+    // 1 note at t=0, 32rt wait, 2 notes at t=32 -> must emit L=4 32rt loop with direct Entry
+    let notes = vec![(0, tone(0)), (32, tone(2)), (32, tone(3))];
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let row = Row::from_events(&mut events, &mut state, None, None, true);
+    verify_row(&row, &notes, None, false);
+
+    // Expect: Repeater(1), Entry(1 note, !prev_wire), LoopNear(4), LoopMid(4,4,4) x2, LoopFar(4), Exit(1 note), WireNotes(1 note)
+    assert_eq!(row.slices().len(), 8);
+    assert!(matches!(row.slices()[0], Slice::Repeater { delay: 1, .. }));
+    assert!(matches!(
+        row.slices()[1],
+        Slice::Entry {
+            note: Some(_),
+            prev_wire: false,
+            entry_east: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        row.slices()[2],
+        Slice::LoopNear { entry_delay: 4, .. }
+    ));
+    assert!(matches!(
+        row.slices()[3],
+        Slice::LoopMid {
+            entry_lane: 4,
+            center_delay: 4,
+            exit_lane: 4,
+            ..
+        }
+    ));
+    assert!(matches!(
+        row.slices()[4],
+        Slice::LoopMid {
+            entry_lane: 4,
+            center_delay: 4,
+            exit_lane: 4,
+            ..
+        }
+    ));
+    assert!(matches!(
+        row.slices()[5],
+        Slice::LoopFar { exit_delay: 4, .. }
+    ));
+    assert!(matches!(
+        row.slices()[6],
+        Slice::Exit {
+            note: Some(_),
+            next_wire: true,
+            ..
+        }
+    ));
+    assert!(matches!(row.slices()[7], Slice::WireNotes { .. }));
+}
+
+#[test]
+fn matches_conveyor1_v2_short_delay_chords() {
+    // Reproduces conveyor1_v2: 3 notes -> 2rt -> 2 notes -> 2rt -> 4 notes -> 2rt -> 6 notes
+    let notes = vec![
+        (1, tone(0)),
+        (1, tone(1)),
+        (1, tone(2)),
+        (3, tone(3)),
+        (3, tone(4)),
+        (5, tone(5)),
+        (5, tone(6)),
+        (5, tone(7)),
+        (5, tone(8)),
+        (7, tone(9)),
+        (7, tone(10)),
+        (7, tone(11)),
+        (7, tone(12)),
+        (7, tone(13)),
+        (7, tone(14)),
+    ];
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let row = Row::from_events(&mut events, &mut state, None, None, true);
+    verify_row(&row, &notes, None, false);
+
+    // Slice 1 = 3-note SinkNotes, Slice 3 = 2-note SinkNotes ([center, x=2, None])
+    assert!(matches!(
+        row.slices()[1],
+        Slice::SinkNotes {
+            notes: [Some(_), Some(_), Some(_)]
+        }
+    ));
+    assert!(matches!(
+        row.slices()[3],
+        Slice::SinkNotes {
+            notes: [Some(_), Some(_), None]
+        }
+    ));
+    // Verify 2-note SinkNotes places air at x=0, note at x=1 and x=2
+    let z = 3;
+    assert_eq!(
+        row.get_block_or_air(BlockPos::new(0, 1, z)),
+        BlockState::AIR
+    );
+    assert_eq!(
+        row.get_block(BlockPos::new(1, 1, z)).unwrap().name.as_ref(),
+        "minecraft:note_block"
+    );
+    assert_eq!(
+        row.get_block(BlockPos::new(2, 1, z)).unwrap().name.as_ref(),
+        "minecraft:note_block"
+    );
+}
+
+#[test]
+fn middle_row_wire_first_allocation_uses_six_repeaters_at_24rt() {
+    // 24rt with coarse=None: L=4 should use 6 repeaters + 2 optional wires (entry_lane=0, exit_lane=0)
+    let notes = vec![(0, tone(0)), (24, tone(1))];
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let row = Row::from_events(&mut events, &mut state, None, None, true);
+    verify_row(&row, &notes, None, false);
+
+    assert!(matches!(
+        row.slices()[3],
+        Slice::LoopMid {
+            entry_lane: 0,
+            center_delay: 4,
+            exit_lane: 4,
+            ..
+        }
+    ));
+    assert!(matches!(
+        row.slices()[4],
+        Slice::LoopMid {
+            entry_lane: 4,
+            center_delay: 4,
+            exit_lane: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn refreshes_signal_before_conveyor_after_long_chord() {
+    // 28 notes at t=0 -> 14 WireNotes cols (signal drops to 2 < 3), then 30rt wait
+    let mut notes: Vec<_> = (0..28).map(|i| (0, tone(i))).collect();
+    notes.push((30, tone(0)));
+
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let row = Row::from_events(&mut events, &mut state, None, None, true);
+    verify_row(&row, &notes, None, false);
+}
+
+#[test]
+fn back_to_back_conveyor_loops_preserve_parity_and_timing() {
+    let notes = vec![
+        (0, tone(0)),
+        (30, tone(1)),
+        (60, tone(2)),
+        (60, tone(3)),
+        (95, tone(4)),
+        (95, tone(5)),
+        (95, tone(6)),
+        (140, tone(7)),
+    ];
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let row = Row::from_events(&mut events, &mut state, NonZero::new(4), None, true);
+    verify_row(&row, &notes, NonZero::new(4), false);
+}
+
+#[test]
+fn bounded_rows_never_split_a_loop_and_drain_all_events() {
+    let notes = vec![
+        (0, tone(0)),
+        (45, tone(1)),
+        (45, tone(2)),
+        (90, tone(3)),
+        (92, tone(4)),
+        (160, tone(5)),
+    ];
+    let limit = NonZero::new(10);
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let mut rows = Vec::new();
+    while events.pending().is_some() {
+        let south = rows.len() % 2 == 0;
+        let row = Row::from_events(&mut events, &mut state, NonZero::new(4), limit, south);
+        assert!(row.slices().len() <= 10);
+        assert!(!row.slices().is_empty());
+        rows.push(row);
+    }
+    assert!(rows.len() >= 2);
+}
+
+#[test]
+fn bounded_row_closing_preserves_turn_priority_and_exit_wire() {
+    // Case 1: bounded row ends on a chained repeater while wait > coarse -> must cap at coarse - 1
+    let notes = vec![(15, tone(0))];
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let row = Row::from_events(
+        &mut events,
+        &mut state,
+        NonZero::new(4),
+        NonZero::new(2),
+        true,
+    );
+    assert_eq!(row.slices().len(), 2);
+    assert!(matches!(row.slices()[0], Slice::Repeater { delay: 4, .. }));
+    assert!(matches!(row.slices()[1], Slice::Repeater { delay: 3, .. }));
+    assert_eq!(state.signal, Signal::Repeater);
+
+    // Case 2: bounded row ends exactly on Exit with more events pending -> next_wire must be true
+    let notes = vec![(0, tone(0)), (28, tone(1)), (32, tone(2))];
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let row = Row::from_events(&mut events, &mut state, None, NonZero::new(7), true);
+    assert_eq!(row.slices().len(), 7);
+    assert!(matches!(
+        row.slices()[6],
+        Slice::Exit {
+            next_wire: true,
+            ..
+        }
+    ));
+    assert_eq!(state.signal, Signal::Wire(14));
+    assert!(events.pending().is_some());
+}
+
+#[test]
+fn northbound_loop_matches_conveyor_litematic_block_states() {
+    // Northbound 32rt loop with Entry(prev_wire=true, entry_east=true) at odd world z=7,
+    // matching something/conveyor.litematic z=7..=2 verbatim on y=1 and y=2.
+    let notes = vec![
+        (0, tone(0)),
+        (0, tone(1)),
+        (0, tone(2)),
+        (32, tone(3)),
+        (32, tone(4)),
+    ];
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    // For northbound row of 9 slices (z=8 down to z=0):
+    // slice 0 (z=8, even): Repeater(1)
+    // slice 1 (z=7, odd):  WireNotes(2) -> wait: put z_odd=true at start so slice 2 lands on odd z!
+    let mut state = State {
+        z_odd: true,
+        ..State::default()
+    };
+    let row = Row::from_events(&mut events, &mut state, None, None, false);
+    verify_row(&row, &notes, None, true);
+
+    // Slice 2 is Entry (prev_wire=true, entry_east=true, south_bound=false) -> z = 6 in row (world odd)
+    // Check exact redstone properties matching conveyor.litematic z=7..=2:
+    let entry_z = (row.slices().len() - 1 - 2) as i32;
+    let entry_top = row.get_block(BlockPos::new(1, 2, entry_z)).unwrap();
+    assert_eq!(
+        entry_top.properties.get("east").map(AsRef::as_ref),
+        Some("side")
+    );
+    assert_eq!(
+        entry_top.properties.get("south").map(AsRef::as_ref),
+        Some("side")
+    );
+    let entry_drop = row.get_block(BlockPos::new(2, 1, entry_z)).unwrap();
+    assert_eq!(
+        entry_drop.properties.get("west").map(AsRef::as_ref),
+        Some("up")
+    );
+    assert_eq!(
+        entry_drop.properties.get("north").map(AsRef::as_ref),
+        Some("side")
+    );
+
+    let near_z = entry_z - 1;
+    assert_eq!(
+        row.get_block(BlockPos::new(1, 1, near_z))
+            .unwrap()
+            .name
+            .as_ref(),
+        "minecraft:target"
+    );
+    let near_rep = row.get_block(BlockPos::new(2, 1, near_z)).unwrap();
+    assert_eq!(
+        near_rep.properties.get("facing").map(AsRef::as_ref),
+        Some("south")
+    );
+    assert_eq!(
+        near_rep.properties.get("delay").map(AsRef::as_ref),
+        Some("4")
+    );
+    let near_wire = row.get_block(BlockPos::new(0, 1, near_z)).unwrap();
+    assert_eq!(
+        near_wire.properties.get("east").map(AsRef::as_ref),
+        Some("side")
+    );
+    assert_eq!(
+        near_wire.properties.get("north").map(AsRef::as_ref),
+        Some("side")
+    );
+
+    let mid1_z = entry_z - 2;
+    let mid_center = row.get_block(BlockPos::new(1, 1, mid1_z)).unwrap();
+    assert_eq!(
+        mid_center.properties.get("facing").map(AsRef::as_ref),
+        Some("north")
+    );
+
+    let far_z = entry_z - 4;
+    assert_eq!(
+        row.get_block(BlockPos::new(1, 1, far_z))
+            .unwrap()
+            .name
+            .as_ref(),
+        "minecraft:target"
+    );
+    let far_wire = row.get_block(BlockPos::new(2, 1, far_z)).unwrap();
+    assert_eq!(
+        far_wire.properties.get("south").map(AsRef::as_ref),
+        Some("side")
+    );
+    assert_eq!(
+        far_wire.properties.get("west").map(AsRef::as_ref),
+        Some("side")
+    );
+
+    let exit_z = entry_z - 5;
+    let exit_climb = row.get_block(BlockPos::new(0, 1, exit_z)).unwrap();
+    assert_eq!(
+        exit_climb.properties.get("east").map(AsRef::as_ref),
+        Some("up")
+    );
+    assert_eq!(
+        exit_climb.properties.get("south").map(AsRef::as_ref),
+        Some("side")
+    );
+    let exit_top = row.get_block(BlockPos::new(1, 2, exit_z)).unwrap();
+    assert_eq!(
+        exit_top.properties.get("west").map(AsRef::as_ref),
+        Some("side")
+    );
+    assert_eq!(
+        exit_top.properties.get("north").map(AsRef::as_ref),
+        Some("side")
+    );
+}
+
+#[test]
+fn empty_and_litematic_round_trip() {
+    let empty: Vec<(RedStoneTick, Tone)> = Vec::new();
+    let layout = ConveyorLayout::new(empty, None);
+    assert_eq!(layout.size().x, 0);
+
+    let track1 = vec![(0, tone(0)), (32, tone(1)), (35, tone(2))];
+    let track2 = vec![(5, tone(3)), (40, tone(4)), (40, tone(5))];
+    let multi = MultiConveyorLayout::new([(track1, None), (track2, NonZero::new(4))], true);
+    let mut bytes = Vec::new();
+    multi
+        .as_litematic(
+            Metadata {
+                name: "Conveyor Test",
+                description: "Round-trip",
+                author: "nbs-fractal",
+            },
+            &mut bytes,
+        )
+        .unwrap();
+    let nbt = gzip_with_limit(&bytes, 1 << 20).unwrap();
+    let doc = Document::parse(&nbt).unwrap();
+    assert_eq!(doc.regions[0].size(), multi.size());
+}
+
+#[test]
+fn prefix_repeater_saves_one_column_just_above_loop_capacity() {
+    // 4-note chord at t=0 (ends on Wire(14)), then 35rt wait (just over L=4 max 32rt):
+    // Repeater(4) + Entry(!prev_wire) + L=4 (31rt) + Exit = 7 cols instead of 8 cols for L=6.
+    let notes = vec![
+        (0, tone(0)),
+        (0, tone(1)),
+        (0, tone(2)),
+        (0, tone(3)),
+        (35, tone(4)),
+    ];
+    let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+    let mut state = State::default();
+    let row = Row::from_events(&mut events, &mut state, None, None, true);
+    verify_row(&row, &notes, None, false);
+
+    // Repeater(1) + 2*WireNotes + Repeater(4) + Entry + 4 loop + Exit = 10 slices (vs 11 for L=6)
+    assert_eq!(row.len(), 10);
+    assert!(matches!(row.slices()[3], Slice::Repeater { delay: 4, .. }));
+    assert!(matches!(
+        row.slices()[4],
+        Slice::Entry {
+            prev_wire: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn exhaustive_single_wait_sweep_1_to_120_rt() {
+    for coarse in [
+        None,
+        NonZero::new(1),
+        NonZero::new(2),
+        NonZero::new(3),
+        NonZero::new(4),
+    ] {
+        for wait in 1..=120u32 {
+            // Test both chord-absorbed entry (1 note) and empty entry (4 notes)
+            for chord in [1usize, 4] {
+                let mut notes: Vec<_> = (0..chord).map(|i| (0, tone(i as u8))).collect();
+                notes.push((wait, tone(10)));
+                let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+                let mut state = State::default();
+                let row = Row::from_events(&mut events, &mut state, coarse, None, true);
+                verify_row(&row, &notes, coarse, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn pseudo_random_song_stress_and_sparse_density_win() {
+    // Deterministic xorshift song with 200 groups, mixed 1..=8 note chords & 1..=120rt gaps
+    let mut seed = 0x1234_5678u32;
+    let mut next_u32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let mut notes = Vec::new();
+    let mut t = 0u32;
+    for _ in 0..200 {
+        let chord = ((next_u32() % 8) + 1) as usize;
+        for c in 0..chord {
+            notes.push((t, tone((c as u8).wrapping_add((t % 25) as u8))));
+        }
+        t += (next_u32() % 120) + 1;
+    }
+
+    for coarse in [None, NonZero::new(2), NonZero::new(3), NonZero::new(4)] {
+        for south in [true, false] {
+            let mut events = Events::new(notes.iter().copied().peekable(), RedStoneTick::MAX);
+            let mut state = State::default();
+            let row = Row::from_events(&mut events, &mut state, coarse, None, south);
+            verify_row(&row, &notes, coarse, false);
+        }
+    }
+
+    // On sparse long-delay tracks, Conveyor beats Compact substantially (approaching 1/3 as gap grows)
+    let sparse_48: Vec<_> = (0..20).map(|i| (i * 48, tone(i as u8))).collect();
+    let conv_48 = ConveyorLayout::new(sparse_48.iter().copied(), None);
+    let comp_48 = CompactLayout::new(sparse_48.iter().copied(), None, None, 0);
+    assert!(
+        conv_48.size().z * 3 < comp_48.size().z * 2,
+        "expected Conveyor ({}) to be < 2/3 of Compact ({}) on 48rt sparse track",
+        conv_48.size().z,
+        comp_48.size().z
+    );
+
+    let sparse_96: Vec<_> = (0..20).map(|i| (i * 96, tone(i as u8))).collect();
+    let conv_96 = ConveyorLayout::new(sparse_96.iter().copied(), None);
+    let comp_96 = CompactLayout::new(sparse_96.iter().copied(), None, None, 0);
+    assert!(
+        conv_96.size().z * 2 < comp_96.size().z,
+        "expected Conveyor ({}) to be < half of Compact ({}) on 96rt sparse track",
+        conv_96.size().z,
+        comp_96.size().z
+    );
+}
