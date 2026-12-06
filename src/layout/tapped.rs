@@ -8,7 +8,7 @@ use super::compose::{ClippedCombinator, EvenlyArrangedCombinator, ReverseCombina
 use super::compose::{Sequence, SequencedCombinator, WithFloorCombinator};
 use super::tap::TapTemplate;
 use super::{Axis, Layout};
-use crate::{BlockPos, BlockSize, BlockState, RedStoneTick, analysis::BoundedTec};
+use crate::{BlockPos, BlockSize, BlockState, Playable, RedStoneTick, analysis::BoundedTec};
 use rsnbs::note::{Instrument, Key, Tone};
 use std::{collections::HashSet, num::NonZero};
 
@@ -70,6 +70,7 @@ impl TappedLayout {
                 .into_iter()
                 .map(|(tick, tones)| (tick + current_layer * 2, tones))
                 .flat_map(|(tick, tones)| tones.into_iter().map(move |tone| (tick, tone)));
+            let notes = Playable::new(notes, &[]);
             let rows: Vec<Row> = Row::new(notes, repeater_coarse, wrap_length).collect();
 
             // the bottom line carries the switch

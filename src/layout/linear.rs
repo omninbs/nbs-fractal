@@ -6,7 +6,7 @@ use super::blocks::{Facing, WireConn, chain_block, inst_block, note_block, repea
 use super::blocks::{redstone_block, sticky_piston, wire_state};
 use super::compose::{ClippedCombinator, EvenlyArrangedCombinator};
 use super::compose::{OverlaidCombinator, WithFloorCombinator};
-use crate::{BlockPos, BlockSize, BlockState, forward_layout};
+use crate::{BlockPos, BlockSize, BlockState, Playable, forward_layout};
 use rsnbs::note::Tone;
 use rsnbs::types::{Tick, TimeAnchor};
 use std::{collections::HashSet, iter::from_fn, num::NonZero, vec::IntoIter as VecIter};
@@ -20,16 +20,21 @@ pub struct MultiLinearLayout(EvenlyArrangedCombinator<LinearLayout>);
 
 impl MultiLinearLayout {
     /// Create a linear layout from per-track notes.
-    pub fn new<Trks, Trk, A, T>(tracks: Trks, gap: u32, song_length: Tick) -> Self
+    pub fn new<'a, A, T, Trks, Trk>(tracks: Trks, gap: u32, song_length: Tick) -> Self
     where
-        Trks: IntoIterator<Item = Trk>,
-        Trk: IntoIterator<Item = (A, T)>,
+        Trks: IntoIterator<Item = Playable<'a, Trk>>,
+        Playable<'a, Trk>: Iterator<Item = (A, T)>,
         A: TimeAnchor,
         T: Into<Tone>,
-        for<'a> &'a Trks: IntoIterator<Item = &'a Trk>,
-        for<'a> &'a Trk: IntoIterator<Item = (&'a A, &'a T)>,
     {
-        let scale = ScaleMode::from_tracks(&tracks);
+        let tracks: Vec<Vec<(Tick, Tone)>> = tracks
+            .into_iter()
+            .map(|notes| {
+                let notes = notes.map(|(anchor, note)| (anchor.into_tick(), note.into()));
+                notes.collect()
+            })
+            .collect();
+        let scale = ScaleMode::new(tracks.iter().flatten().map(|&(tick, _)| tick));
         let layouts = tracks.into_iter().flat_map(|notes| {
             let cells = Cells::new(notes, scale, song_length);
             LinearLayout::from_cells(cells, scale, None, 0)
@@ -46,7 +51,7 @@ pub struct StackedLinearLayout(EvenlyArrangedCombinator<WithFloorCombinator<Line
 
 impl StackedLinearLayout {
     /// Create a stacked linear layout from per-track notes.
-    pub fn new<Trks, Trk, A, T>(
+    pub fn new<'a, A, T, Trks, Trk>(
         tracks: Trks,
         wrap_length: Option<NonZero<usize>>,
         gap: u32,
@@ -54,14 +59,19 @@ impl StackedLinearLayout {
         song_length: Tick,
     ) -> Self
     where
-        Trks: IntoIterator<Item = Trk>,
-        Trk: IntoIterator<Item = (A, T)>,
+        Trks: IntoIterator<Item = Playable<'a, Trk>>,
+        Playable<'a, Trk>: Iterator<Item = (A, T)>,
         A: TimeAnchor,
         T: Into<Tone>,
-        for<'a> &'a Trks: IntoIterator<Item = &'a Trk>,
-        for<'a> &'a Trk: IntoIterator<Item = (&'a A, &'a T)>,
     {
-        let scale = ScaleMode::from_tracks(&tracks);
+        let tracks: Vec<Vec<(Tick, Tone)>> = tracks
+            .into_iter()
+            .map(|notes| {
+                let notes = notes.map(|(anchor, note)| (anchor.into_tick(), note.into()));
+                notes.collect()
+            })
+            .collect();
+        let scale = ScaleMode::new(tracks.iter().flatten().map(|&(tick, _)| tick));
         let layouts = tracks.into_iter().flat_map(|notes| {
             let cells = Cells::new(notes, scale, song_length);
             let layer = LinearLayout::from_cells(cells, scale, wrap_length, gap);
@@ -87,20 +97,21 @@ pub struct LinearLayout(ClippedCombinator<EvenlyArrangedCombinator<RowLayout>>);
 
 impl LinearLayout {
     /// Builds the foldable timeline for one track from its notes.
-    pub fn new<Trk, A, T>(
-        notes: Trk,
+    pub fn new<'a, A, T, I>(
+        notes: Playable<'a, I>,
         wrap_length: Option<NonZero<usize>>,
         gap: u32,
         song_length: Tick,
     ) -> impl Iterator<Item = Self>
     where
-        Trk: IntoIterator<Item = (A, T)>,
+        Playable<'a, I>: Iterator<Item = (A, T)>,
         A: TimeAnchor,
         T: Into<Tone>,
-        for<'a> &'a Trk: IntoIterator<Item = (&'a A, &'a T)>,
     {
-        let ticks = IntoIterator::into_iter(&notes).map(|(anchor, _)| (*anchor).into_tick());
-        let scale = ScaleMode::new(ticks);
+        let notes: Vec<(Tick, Tone)> = notes
+            .map(|(anchor, note)| (anchor.into_tick(), note.into()))
+            .collect();
+        let scale = ScaleMode::new(notes.iter().map(|&(tick, _)| tick));
         let cells = Cells::new(notes, scale, song_length);
         Self::from_cells(cells, scale, wrap_length, gap)
     }
@@ -251,19 +262,6 @@ pub enum ScaleMode {
 
 impl ScaleMode {
     const SCALE_MODES: [Tick; 3] = [4, 3, 2];
-
-    /// Selects the coarsest scale compatible with every event timestamp.
-    pub fn from_tracks<'a, Trks, Trk: 'a, A: 'a, T: 'a>(tracks: &'a Trks) -> Self
-    where
-        &'a Trks: IntoIterator<Item = &'a Trk>,
-        &'a Trk: IntoIterator<Item = (&'a A, &'a T)>,
-        A: TimeAnchor,
-    {
-        let ticks = tracks
-            .into_iter()
-            .flat_map(|track| track.into_iter().map(|(anchor, _)| (*anchor).into_tick()));
-        Self::new(ticks)
-    }
 
     /// Selects the coarsest scale compatible with all timestamps.
     ///

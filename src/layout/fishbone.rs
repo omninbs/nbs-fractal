@@ -3,7 +3,7 @@
 use super::Layout;
 use super::blocks::{Facing, WireConn, chain_block, inst_block, note_block, repeater, wire_state};
 use super::compose::EvenlyArrangedCombinator;
-use crate::{BlockPos, BlockSize, BlockState, forward_layout};
+use crate::{BlockPos, BlockSize, BlockState, Playable, forward_layout};
 use rsnbs::note::Tone;
 use rsnbs::types::{Tick, TimeAnchor};
 use std::collections::HashSet;
@@ -17,14 +17,12 @@ pub struct MultiFishboneLayout(EvenlyArrangedCombinator<FishboneLayout>);
 
 impl MultiFishboneLayout {
     /// Create a fishbone layout from per-track notes.
-    pub fn new<Trks, Trk, A, T>(tracks: Trks, gap: u32, song_length: Tick) -> Self
+    pub fn new<'a, A, T, Trks, Trk>(tracks: Trks, gap: u32, song_length: Tick) -> Self
     where
-        Trks: IntoIterator<Item = Trk>,
-        Trk: IntoIterator<Item = (A, T)>,
+        Trks: IntoIterator<Item = Playable<'a, Trk>>,
+        Playable<'a, Trk>: Iterator<Item = (A, T)>,
         A: TimeAnchor,
         T: Into<Tone>,
-        for<'a> &'a Trks: IntoIterator<Item = &'a Trk>,
-        for<'a> &'a Trk: IntoIterator<Item = (&'a A, &'a T)>,
     {
         let layouts = tracks
             .into_iter()
@@ -47,9 +45,9 @@ impl FishboneLayout {
     /// Splits a track's notes into as many fishbone lanes as needed, each
     /// group consuming up to two notes, keeping every cell up to `song_length`
     /// alive even when silent.
-    pub fn new<Trk, A, T>(notes: Trk, song_length: Tick) -> impl Iterator<Item = Self>
+    pub fn new<'a, A, T, I>(notes: Playable<'a, I>, song_length: Tick) -> impl Iterator<Item = Self>
     where
-        Trk: IntoIterator<Item = (A, T)>,
+        Playable<'a, I>: Iterator<Item = (A, T)>,
         A: TimeAnchor,
         T: Into<Tone>,
     {

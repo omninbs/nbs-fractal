@@ -1,6 +1,7 @@
 //! Placement of panning and volume in the Torrent layout.
 
 use nbs_fractal::BlockPos;
+use nbs_fractal::Playable;
 use nbs_fractal::layout::{Layout, torrent::TorrentLayout};
 use rsnbs::note::{Instrument, Key, Note, Tone};
 use rsnbs::types::{Panning, Volume};
@@ -43,7 +44,7 @@ fn placed(layout: &impl Layout) -> Vec<BlockPos> {
 #[test]
 fn louder_lands_nearer_the_axis() {
     let layout = TorrentLayout::new(
-        [(0u32, note(0, 100)), (1, note(0, 20))],
+        Playable::new([(0u32, note(0, 100)), (1, note(0, 20))], &[]),
         TorrentLayout::DEFAULT_TRACKS,
         false,
     );
@@ -56,7 +57,11 @@ fn louder_lands_nearer_the_axis() {
 /// the 48-block falloff rather than at its sensory midpoint.
 #[test]
 fn volume_falls_off_linearly() {
-    let layout = TorrentLayout::new([(0u32, note(0, 50))], TorrentLayout::DEFAULT_TRACKS, false);
+    let layout = TorrentLayout::new(
+        Playable::new([(0u32, note(0, 50))], &[]),
+        TorrentLayout::DEFAULT_TRACKS,
+        false,
+    );
     let placed = placed(&layout);
     let distance = |p: &BlockPos| (p.x - AXIS).pow(2) + (p.y - AXIS_Y).pow(2);
     assert_eq!(distance(&placed[0]), 24 * 24);
@@ -65,7 +70,7 @@ fn volume_falls_off_linearly() {
 #[test]
 fn panning_spreads_across_the_axis() {
     let layout = TorrentLayout::new(
-        [(0u32, note(-100, 100)), (1, note(100, 100))],
+        Playable::new([(0u32, note(-100, 100)), (1, note(100, 100))], &[]),
         TorrentLayout::DEFAULT_TRACKS,
         false,
     );
@@ -119,8 +124,13 @@ fn sweep_all_panning_and_volume() {
         }
     }
 
-    let layout = TorrentLayout::new(notes, TorrentLayout::DEFAULT_TRACKS, false);
-    assert_eq!(placed(&layout).len(), TICKS * voices.len());
+    let layout = TorrentLayout::new(
+        Playable::new(notes, &[]),
+        TorrentLayout::DEFAULT_TRACKS,
+        false,
+    );
+    let audible = paths.iter().flatten().filter(|(_, vol)| *vol > 0).count();
+    assert_eq!(placed(&layout).len(), audible);
 
     let metadata = nbs_fractal::layout::Metadata {
         name: "Note Block Track Schematic",
@@ -135,8 +145,12 @@ fn sweep_all_panning_and_volume() {
 #[test]
 fn every_voice_is_placed() {
     let notes: Vec<(u32, Note)> = (0..24)
-        .map(|i| (i, note((i as i32 * 8 - 96) as i8, (i * 4) as u8)))
+        .map(|i| (i, note((i as i32 * 8 - 96) as i8, (i * 4 + 4) as u8)))
         .collect();
-    let layout = TorrentLayout::new(notes, TorrentLayout::DEFAULT_TRACKS, false);
+    let layout = TorrentLayout::new(
+        Playable::new(notes, &[]),
+        TorrentLayout::DEFAULT_TRACKS,
+        false,
+    );
     assert_eq!(placed(&layout).len(), 24);
 }

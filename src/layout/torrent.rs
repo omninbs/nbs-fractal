@@ -4,7 +4,7 @@ use super::Layout;
 use super::base::{signed, size_of};
 use super::blocks::{Facing, WireConn, chain_block, inst_block, note_block, repeater, wire_state};
 use super::compose::{EvenlyArrangedCombinator, OverlaidCombinator};
-use crate::{BlockPos, BlockSize, BlockState, playable};
+use crate::{BlockPos, BlockSize, BlockState, Playable};
 use litematica::{model::document::Document, task::decompress::gzip_with_limit};
 use rsnbs::note::{Note, Tone};
 use rsnbs::types::TimeAnchor;
@@ -92,9 +92,13 @@ impl TorrentLayout {
     /// startup in front, and steps the slices evenly two deep behind it. Tracks
     /// are axis-relative, as `DEFAULT_TRACKS` and `--track` give them; with
     /// `omit_empty`, a track that never sounds is dropped.
-    pub fn new<Trk, A, T, Trks>(notes: Trk, tracks: Trks, omit_empty: bool) -> Self
+    pub fn new<'a, A, T, Trk, Trks>(
+        notes: Playable<'a, Trk>,
+        tracks: Trks,
+        omit_empty: bool,
+    ) -> Self
     where
-        Trk: IntoIterator<Item = (A, T)>,
+        Playable<'a, Trk>: Iterator<Item = (A, T)>,
         A: TimeAnchor,
         T: Into<Note>,
         Trks: IntoIterator<Item = (i32, i32)>,
@@ -129,13 +133,13 @@ impl TorrentLayout {
     /// centres, routing every voice to the free slot that hears it nearest. With
     /// `omit_empty`, a track that never sounds is dropped; the rest come back
     /// sorted so the layout can look them up by key.
-    fn fill<Trk, A, T>(
-        notes: Trk,
+    fn fill<'a, A, T, Trk>(
+        notes: Playable<'a, Trk>,
         mut tracks: Vec<(i32, i32)>,
         omit_empty: bool,
     ) -> (Vec<(i32, i32)>, Vec<BTreeMap<(i32, i32, i32), Tone>>)
     where
-        Trk: IntoIterator<Item = (A, T)>,
+        Playable<'a, Trk>: Iterator<Item = (A, T)>,
         A: TimeAnchor,
         T: Into<Note>,
     {
@@ -171,7 +175,7 @@ impl TorrentLayout {
     ) -> BTreeMap<(i32, i32, i32), Tone> {
         let mut free = slots.to_vec();
         let mut placed = BTreeMap::new();
-        for note in playable(notes) {
+        for note in notes {
             let heard = (note.panning.get(), note.velocity.get());
             let near = free.iter().enumerate();
             let pick = near.min_by_key(|(_, (at, _))| Self::score(heard, *at));

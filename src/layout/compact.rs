@@ -4,8 +4,9 @@ use super::bamboo::{JointTemplate, State};
 use super::blocks::{Facing, WireConn, chain_block, inst_block, note_block, repeater, wire_state};
 use super::compose::{ClippedCombinator, EvenlyArrangedCombinator, WithFloorCombinator};
 use super::{Events, Layout};
-use crate::{BlockPos, BlockSize, BlockState, RedStoneTick, forward_layout};
+use crate::{BlockPos, BlockSize, BlockState, Playable, RedStoneTick, forward_layout};
 use rsnbs::note::Tone;
+use rsnbs::types::TimeAnchor;
 use std::{collections::HashSet, iter, num::NonZero};
 
 // Shell: MultiCompactLayout
@@ -19,15 +20,16 @@ pub struct MultiCompactLayout(EvenlyArrangedCombinator<WithFloorCombinator<Compa
 impl MultiCompactLayout {
     /// Create a multi-track compact layout from multiple redstone note groups,
     /// one [`CompactLayout`] line per group.
-    pub fn new<Trks, Trk, T>(
+    pub fn new<'a, A, T, Trks, I>(
         tracks: Trks,
         wrap_length: Option<NonZero<usize>>,
         gap: u32,
         full_floor: bool,
     ) -> Self
     where
-        Trks: IntoIterator<Item = (Trk, Option<NonZero<RedStoneTick>>)>,
-        Trk: IntoIterator<Item = (RedStoneTick, T)>,
+        Trks: IntoIterator<Item = (Playable<'a, I>, Option<NonZero<RedStoneTick>>)>,
+        Playable<'a, I>: Iterator<Item = (A, T)>,
+        A: TimeAnchor,
         T: Into<Tone>,
     {
         let layers = tracks.into_iter().map(|(notes, coarse)| {
@@ -50,12 +52,17 @@ pub struct CompactLayout(ClippedCombinator<EvenlyArrangedCombinator<RowLayout>>)
 
 impl CompactLayout {
     /// Builds one track's compact line at the given inter-track `gap`.
-    pub fn new<I: IntoIterator<Item = (RedStoneTick, T)>, T: Into<Tone>>(
-        notes: I,
+    pub fn new<'a, A, T, I>(
+        notes: Playable<'a, I>,
         repeater_coarse: Option<NonZero<RedStoneTick>>,
         wrap_length: Option<NonZero<usize>>,
         gap: u32,
-    ) -> Self {
+    ) -> Self
+    where
+        Playable<'a, I>: Iterator<Item = (A, T)>,
+        A: TimeAnchor,
+        T: Into<Tone>,
+    {
         let width = 4 + gap;
         let rows = Row::new(notes, repeater_coarse, wrap_length);
         Self::from_rows(rows, width)
@@ -89,15 +96,21 @@ pub struct Row {
 
 impl Row {
     /// Reads `notes` into rows, one per serpentine pass.
-    pub fn new<I: IntoIterator<Item = (RedStoneTick, T)>, T: Into<Tone>>(
-        notes: I,
+    pub fn new<'a, A, T, I>(
+        notes: Playable<'a, I>,
         repeater_coarse: Option<NonZero<RedStoneTick>>,
         wrap_length: Option<NonZero<usize>>,
-    ) -> impl Iterator<Item = Self> {
+    ) -> impl Iterator<Item = Self>
+    where
+        Playable<'a, I>: Iterator<Item = (A, T)>,
+        A: TimeAnchor,
+        T: Into<Tone>,
+    {
         let coarse = repeater_coarse;
         let len = wrap_length.map_or(usize::MAX, NonZero::get);
         // states
-        let mut events = Events::new(notes.into_iter().peekable(), RedStoneTick::MAX);
+        let notes = notes.map(|(anchor, note)| (anchor.into_tick(), note));
+        let mut events = Events::new(notes.peekable(), RedStoneTick::MAX);
         let mut state = State::default();
         let mut south = true;
 

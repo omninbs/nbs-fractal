@@ -1,5 +1,6 @@
 use clap::Parser;
 use itertools::Either;
+use nbs_fractal::Playable;
 use nbs_fractal::analysis::reuse::{plan_to_tecs, reuse_flow};
 use nbs_fractal::analysis::{BoundedTec, TePlane, TransEqClass};
 use nbs_fractal::layout::compact::MultiCompactLayout;
@@ -84,6 +85,7 @@ struct Compact {
 impl Compact {
     fn run(self) {
         let song = open_song(&self.input);
+        let layers = &song.layers;
         let tempo = song.header.tempo;
         let coarse = NonZero::new(self.coarse);
         let groups = match self.breaks {
@@ -92,7 +94,8 @@ impl Compact {
         };
         let tracks = groups
             .into_iter()
-            .flat_map(|group| group_lines(group, tempo, self.halves, coarse));
+            .flat_map(|group| group_lines(group, tempo, self.halves, coarse))
+            .map(|(notes, coarse)| (Playable::new(notes, layers), coarse));
         let wrap_length = NonZero::new(self.wrap);
         let layout = MultiCompactLayout::new(tracks, wrap_length, self.gap, self.full_floor);
         let description = format!("Compact from {}", self.input);
@@ -110,10 +113,9 @@ fn group_lines(
     tempo: f32,
     halves: bool,
     coarse: Option<NonZero<Tick>>,
-) -> impl Iterator<Item = (Vec<(Tick, Note)>, Option<NonZero<Tick>>)> {
+) -> impl Iterator<Item = (Vec<(Position, Note)>, Option<NonZero<Tick>>)> {
     let rate = if halves { 20 } else { 10 };
     let notes = group.rescale_to_tick_rate(tempo, rate);
-    let notes = notes.map(|(pos, note)| (pos.into_tick(), note));
     let lines = match halves {
         true => split_halves(notes).to_vec(),
         false => vec![notes.collect()],
@@ -125,13 +127,15 @@ fn group_lines(
 }
 
 /// Splits a game-tick note stream into two redstone lines by tick parity.
-fn split_halves<I, T>(notes: I) -> [Vec<(Tick, T)>; 2]
+fn split_halves<I, A, T>(notes: I) -> [Vec<(A, T)>; 2]
 where
-    I: IntoIterator<Item = (Tick, T)>,
+    I: IntoIterator<Item = (A, T)>,
+    A: TimeAnchor,
 {
-    let mut lines: [Vec<(Tick, T)>; 2] = Default::default();
-    for (tick, note) in notes {
-        lines[(tick % 2) as usize].push((tick / 2, note));
+    let mut lines: [Vec<(A, T)>; 2] = Default::default();
+    for (anchor, note) in notes {
+        let tick = anchor.into_tick();
+        lines[(tick % 2) as usize].push((anchor.with_tick(tick / 2), note));
     }
     lines
 }
@@ -174,6 +178,9 @@ impl Linear {
             true => vec![notes],
             false => notes.split_by_layer_gaps(),
         };
+        let tracks = tracks
+            .into_iter()
+            .map(|notes| Playable::new(notes, &song.layers));
         let description = format!("Linear from {}", self.input);
 
         if let Some(wrap) = NonZero::new(self.wrap) {
@@ -221,6 +228,9 @@ impl Fishbone {
             true => vec![notes],
             false => notes.split_by_layer_gaps(),
         };
+        let tracks = tracks
+            .into_iter()
+            .map(|notes| Playable::new(notes, &song.layers));
         let layout = MultiFishboneLayout::new(tracks, self.gap, song_length);
         let description = format!("Fishbone from {}", self.input);
         write_schematic(layout, self.floor, description, &self.output);
@@ -260,13 +270,15 @@ impl Torrent {
         let song = open_song(&self.input);
         let limit = self.ticks.unwrap_or(u32::MAX);
         let notes = song
-            .resolved_notes()
+            .notes
+            .into_iter()
             .filter(|(pos, _)| pos.into_tick() < limit);
         let tracks = match self.tracks.is_empty() {
             true => Either::Left(TorrentLayout::DEFAULT_TRACKS.into_iter()),
             false => Either::Right(self.tracks.iter().map(|t| (t.0, t.1))),
         };
-        let layout = TorrentLayout::new(notes, tracks, !self.all_tracks);
+        let layout =
+            TorrentLayout::new(Playable::new(notes, &song.layers), tracks, !self.all_tracks);
         let description = format!("Torrent from {}", self.input);
         write_schematic(layout, Floor::None, description, &self.output);
     }

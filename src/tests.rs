@@ -547,6 +547,9 @@ fn test_linear_layout() {
         })
         .collect();
     let tracks = notes.split_by_layer_gaps();
+    let tracks = tracks
+        .into_iter()
+        .map(|notes| crate::Playable::new(notes, &[]));
     let layout = MultiLinearLayout::new(tracks, 0, song_length);
     let metadata = crate::layout::Metadata {
         name: "Note Block Track Schematic",
