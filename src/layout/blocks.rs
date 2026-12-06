@@ -28,6 +28,10 @@ pub trait ToneBlocks {
 impl ToneBlocks for Tone {
     fn note_block_state(&self) -> Option<BlockState> {
         let note = self.key.minecraft_note()?;
+        debug_assert!(
+            !matches!(self.instrument, Instrument::Custom(_)),
+            "a custom instrument has no note block to stand on"
+        );
         let instr = self.instrument.note_property();
         let properties = From::from([
             ("note".into(), note.to_string().into()),
