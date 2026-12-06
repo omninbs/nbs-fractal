@@ -4,6 +4,7 @@ pub mod bamboo;
 pub mod blocks;
 pub mod compact;
 pub mod compose;
+pub mod conveyor;
 pub mod copper;
 pub mod fishbone;
 pub mod linear;
@@ -298,6 +299,13 @@ mod events {
         /// Whether any group is still to read.
         pub fn has_next_group(&mut self) -> bool {
             self.notes.peek().is_some()
+        }
+
+        /// The wait before the group after the cached one, if another exists.
+        pub fn next_wait(&mut self) -> Option<RedStoneTick> {
+            self.notes
+                .peek()
+                .map(|&(tick, _)| tick.wrapping_sub(self.last))
         }
 
         /// Spends `ticks` waits, advancing the stream past that many empty events.

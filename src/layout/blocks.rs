@@ -371,6 +371,14 @@ pub fn redstone_block() -> BlockState {
     }
 }
 
+/// Target block, unpowered.
+pub fn target() -> BlockState {
+    BlockState {
+        name: "minecraft:target".into(),
+        properties: From::from([("power".into(), "0".into())]),
+    }
+}
+
 /// Redstone torch with lit state and optional facing.
 pub fn redstone_torch<T: Into<Cow<'static, str>>>(facing: Option<T>, lit: bool) -> BlockState {
     let lit = if lit { "true" } else { "false" };

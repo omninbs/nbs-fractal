@@ -4,6 +4,7 @@ use nbs_fractal::analysis::reuse::{plan_to_tecs, reuse_flow};
 use nbs_fractal::analysis::{BoundedTec, TePlane, TransEqClass};
 use nbs_fractal::layout::compact::MultiCompactLayout;
 use nbs_fractal::layout::compose::WithFloorCombinator;
+use nbs_fractal::layout::conveyor::MultiConveyorLayout;
 use nbs_fractal::layout::fishbone::MultiFishboneLayout;
 use nbs_fractal::layout::linear::{MultiLinearLayout, StackedLinearLayout};
 use nbs_fractal::layout::tapped::TappedLayout;
@@ -25,6 +26,7 @@ use std::{collections::BTreeSet, fs::File, num::NonZero, path::Path, str::FromSt
 )]
 enum Cli {
     Compact(Compact),
+    Conveyor(Conveyor),
     Linear(Linear),
     Fishbone(Fishbone),
     Torrent(Torrent),
@@ -36,6 +38,7 @@ enum Cli {
 fn main() {
     match Cli::parse() {
         Cli::Compact(cmd) => cmd.run(),
+        Cli::Conveyor(cmd) => cmd.run(),
         Cli::Linear(cmd) => cmd.run(),
         Cli::Fishbone(cmd) => cmd.run(),
         Cli::Torrent(cmd) => cmd.run(),
@@ -96,6 +99,54 @@ impl Compact {
         let wrap_length = NonZero::new(self.wrap);
         let layout = MultiCompactLayout::new(tracks, wrap_length, self.gap, self.full_floor);
         let description = format!("Compact from {}", self.input);
+        write_schematic(layout, Floor::None, description, &self.output);
+    }
+}
+
+// Conveyor
+//
+// ++++++++++++============++++++++++++============++++++++++++============
+
+/// Layout (Conveyor): High-density long-delay packed structure.
+///
+/// Folds long waits into 3-wide target-block serpentine loops while keeping
+/// short waits inline, trading short-delay density for up to 12 rt per block
+/// on long waits.
+#[derive(clap::Args)]
+struct Conveyor {
+    /// Path to input NBS file
+    input: String,
+    /// Path to output litematic file
+    #[arg(default_value = "out/generated_conveyor.litematic")]
+    output: String,
+    /// Repeater delay coarseness 1-4 (0 = unlimited)
+    #[arg(short, long, default_value_t = 0)]
+    coarse: u32,
+    /// Add a full floor platform below the build
+    #[arg(short, long)]
+    full_floor: bool,
+    /// Split even/odd game ticks into separate tracks
+    #[arg(long)]
+    halves: bool,
+    /// Split the song into tracks on blank layers
+    #[arg(short = 'b', long)]
+    breaks: bool,
+}
+
+impl Conveyor {
+    fn run(self) {
+        let song = open_song(&self.input);
+        let tempo = song.header.tempo;
+        let coarse = NonZero::new(self.coarse);
+        let groups = match self.breaks {
+            true => song.notes.split_by_layer_gaps(),
+            false => vec![song.notes],
+        };
+        let tracks = groups
+            .into_iter()
+            .flat_map(|group| group_lines(group, tempo, self.halves, coarse));
+        let layout = MultiConveyorLayout::new(tracks, self.full_floor);
+        let description = format!("Conveyor from {}", self.input);
         write_schematic(layout, Floor::None, description, &self.output);
     }
 }
