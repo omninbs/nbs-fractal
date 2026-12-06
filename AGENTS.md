@@ -10,6 +10,7 @@ Example: `fix: keep wrapped linear rows one fixed size`
 
 ## Version Control
 
+- Never push or publish without an explicit instruction.
 - The crate is beta: versions stay in `0.minor.patch`, minor for breaking changes, patch for compatible updates.
 - README commands use interval syntax, e.g. `--version ">=0.1.2, <0.2.0"`.
 - Do not add tests unless the user explicitly asks for them.
