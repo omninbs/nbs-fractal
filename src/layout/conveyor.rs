@@ -7,7 +7,7 @@ use super::blocks::wire_state;
 use super::blocks::{Facing, WireConn, chain_block, inst_block, note_block, repeater, target};
 use super::compose::{EvenlyArrangedCombinator, WithFloorCombinator};
 use super::{Events, Layout};
-use crate::{BlockPos, BlockSize, BlockState, RedStoneTick, forward_layout, playable};
+use crate::{BlockPos, BlockSize, BlockState, RedStoneTick, forward_layout, playable::Sound};
 use rsnbs::note::Tone;
 use std::{collections::HashSet, error::Error, fmt, num::NonZero};
 
@@ -88,8 +88,8 @@ impl ConveyorLayout {
         repeater_coarse: Option<NonZero<RedStoneTick>>,
     ) -> Result<Self, ConveyorError> {
         let notes = notes.into_iter().filter_map(|(tick, note)| {
-            let tone = note.into();
-            playable([tone]).next().map(|tone| (tick, tone))
+            let tone: Tone = note.into();
+            (tick, tone).with_layer(&[])
         });
         let mut events = Events::new(notes.peekable(), RedStoneTick::MAX);
         let mut state = State::default();

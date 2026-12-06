@@ -139,6 +139,7 @@ struct Conveyor {
 impl Conveyor {
     fn run(self) {
         let song = open_song(&self.input);
+        let layers = &song.layers;
         let tempo = song.header.tempo;
         let coarse = NonZero::new(self.coarse);
         let groups = match self.breaks {
@@ -147,7 +148,12 @@ impl Conveyor {
         };
         let tracks = groups
             .into_iter()
-            .flat_map(|group| group_lines(group, tempo, self.halves, coarse));
+            .flat_map(|group| group_lines(group, tempo, self.halves, coarse))
+            .map(|(notes, coarse)| {
+                let notes =
+                    Playable::new(notes, layers).map(|(pos, note)| (pos.into_tick(), note.tone));
+                (notes, coarse)
+            });
         let layout = match MultiConveyorLayout::try_new(tracks, self.full_floor) {
             Ok(layout) => layout,
             Err(err) => {

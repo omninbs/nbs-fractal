@@ -8,7 +8,7 @@ use nbs_fractal::layout::compact::CompactLayout;
 use nbs_fractal::layout::conveyor::{ConveyorError, ConveyorLayout, MultiConveyorLayout, Row};
 use nbs_fractal::layout::conveyor::{Signal, Slice, State};
 use nbs_fractal::layout::{Events, Layout, Metadata};
-use nbs_fractal::{BlockPos, BlockState, RedStoneTick};
+use nbs_fractal::{BlockPos, BlockState, Playable, RedStoneTick};
 use rsnbs::note::{Instrument, Key, Tone};
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZero;
@@ -725,7 +725,7 @@ fn pseudo_random_song_stress_and_sparse_density_win() {
     // On sparse long-delay tracks, Conveyor beats Compact substantially (approaching 1/3 as gap grows)
     let sparse_48: Vec<_> = (0..20).map(|i| (i * 48, tone(i as u8))).collect();
     let conv_48 = ConveyorLayout::new(sparse_48.iter().copied(), None);
-    let comp_48 = CompactLayout::new(sparse_48.iter().copied(), None, None, 0);
+    let comp_48 = CompactLayout::new(Playable::new(sparse_48.iter().copied(), &[]), None, None, 0);
     assert!(
         conv_48.size().z * 3 < comp_48.size().z * 2,
         "expected Conveyor ({}) to be < 2/3 of Compact ({}) on 48rt sparse track",
@@ -735,7 +735,7 @@ fn pseudo_random_song_stress_and_sparse_density_win() {
 
     let sparse_96: Vec<_> = (0..20).map(|i| (i * 96, tone(i as u8))).collect();
     let conv_96 = ConveyorLayout::new(sparse_96.iter().copied(), None);
-    let comp_96 = CompactLayout::new(sparse_96.iter().copied(), None, None, 0);
+    let comp_96 = CompactLayout::new(Playable::new(sparse_96.iter().copied(), &[]), None, None, 0);
     assert!(
         conv_96.size().z * 2 < comp_96.size().z,
         "expected Conveyor ({}) to be < half of Compact ({}) on 96rt sparse track",
