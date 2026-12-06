@@ -8,6 +8,13 @@ Common `<type>` values: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `cho
 
 Example: `fix: keep wrapped linear rows one fixed size`
 
+## Version Control
+
+- The crate is beta: versions stay in `0.minor.patch`, minor for breaking changes, patch for compatible updates.
+- README commands use interval syntax, e.g. `--version ">=0.1.2, <0.2.0"`.
+- Do not add tests unless the user explicitly asks for them.
+- Tests written to check a change are temporary: delete them before committing.
+
 ## Code Style
 
 - `cargo fmt` is always authoritative. Run it after every change and never hand-format against it.
