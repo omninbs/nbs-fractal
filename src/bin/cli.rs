@@ -3,6 +3,7 @@ use itertools::Either;
 use nbs_fractal::Playable;
 use nbs_fractal::analysis::reuse::{plan_to_tecs, reuse_flow};
 use nbs_fractal::analysis::{BoundedTec, TePlane, TransEqClass};
+use nbs_fractal::layout::cascade::CascadeLayout;
 use nbs_fractal::layout::compact::MultiCompactLayout;
 use nbs_fractal::layout::compose::WithFloorCombinator;
 use nbs_fractal::layout::conveyor::MultiConveyorLayout;
@@ -30,6 +31,7 @@ enum Cli {
     Conveyor(Conveyor),
     Linear(Linear),
     Fishbone(Fishbone),
+    Cascade(Cascade),
     Torrent(Torrent),
     Decompose(Decompose),
     Match(Match),
@@ -42,6 +44,7 @@ fn main() {
         Cli::Conveyor(cmd) => cmd.run(),
         Cli::Linear(cmd) => cmd.run(),
         Cli::Fishbone(cmd) => cmd.run(),
+        Cli::Cascade(cmd) => cmd.run(),
         Cli::Torrent(cmd) => cmd.run(),
         Cli::Decompose(cmd) => cmd.run(),
         Cli::Match(cmd) => cmd.run(),
@@ -296,6 +299,36 @@ impl Fishbone {
             .map(|notes| Playable::new(notes, &song.layers));
         let layout = MultiFishboneLayout::new(tracks, self.gap, song_length);
         let description = format!("Fishbone from {}", self.input);
+        write_schematic(layout, self.floor, description, &self.output);
+    }
+}
+
+// Cascade
+//
+// ++++++++++++============++++++++++++============++++++++++++============
+
+/// Layout (Cascade): Wall of rows with pan and volume.
+///
+/// One row per tick laid off a fixed startup, each voice placed by where it is
+/// heard. A voice too wide for one note block is split across two, which a
+/// single-slot layout cannot do.
+#[derive(clap::Args)]
+struct Cascade {
+    /// Path to input NBS file
+    input: String,
+    /// Path to output litematic file
+    #[arg(default_value = "out/generated_cascade.litematic")]
+    output: String,
+    /// Floor platform mode
+    #[arg(short = 'F', long, value_enum, default_value_t)]
+    floor: Floor,
+}
+
+impl Cascade {
+    fn run(self) {
+        let song = open_song(&self.input);
+        let layout = CascadeLayout::new(Playable::new(song.notes, &song.layers));
+        let description = format!("Cascade from {}", self.input);
         write_schematic(layout, self.floor, description, &self.output);
     }
 }
