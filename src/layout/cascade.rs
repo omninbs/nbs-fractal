@@ -23,6 +23,10 @@ const TRACK: [i32; 17] = [
 /// The track straight ahead of the listener: the middle of the wall.
 const AXIS: i32 = TRACK[TRACK.len() / 2];
 
+/// Squared ear error allowed for a centred slot or a balanced split (about 5%
+/// at full volume).
+const ERROR_BUDGET: i32 = 50;
+
 // Layout: CascadeLayout
 //
 // A cascade reads as one continuous sweep rather than many independent lines:
@@ -72,6 +76,9 @@ forward_layout!(CascadeLayout);
 // One tick of the wall. Every slot is heard at a panning and volume from the
 // listener, so a voice is placed by the note blocks that best reproduce what it
 // should sound like, and a voice too wide for one block is split across two.
+// A centred voice stays in the middle while its volume error is small; when it
+// must split, the two blocks keep comparable absolute distances from the
+// centre as far as the budget allows. A panned voice keeps its direction.
 //
 // ++++++++++++============++++++++++++============++++++++++++============
 
@@ -114,11 +121,16 @@ impl Template {
         template
     }
 
-    /// The one or two free slots whose summed images best match `target`, or
-    /// `None` when the wall is full; ties go to fewer note blocks, then to the
-    /// earliest pair.
+    /// Picks the one or two slots whose summed ears best match `target`; `None`
+    /// when full. Centred voices stay in the middle within `ERROR_BUDGET`; split
+    /// pairs balance distances within it, else take the closest; panning wins.
     fn best(free: &[usize], target: Ears) -> Option<(usize, Option<usize>)> {
         let slots = &*SLOTS;
+        let centered = target.left == target.right;
+        let middle = TRACK.len() / 2 * 3;
+        if centered && free.contains(&middle) && slots[middle].ears.error(target) <= ERROR_BUDGET {
+            return Some((middle, None));
+        }
         let mut choice = None;
         let mut least = i32::MAX;
         for &slot in free {
@@ -132,22 +144,31 @@ impl Template {
         if least == 0 {
             return choice;
         }
+        let distance =
+            |index: usize| (TRACK[slots[index].track] + [0, -1, 1][slots[index].cell] - AXIS).abs();
+        let mut pair = None;
         for (first, second) in free
             .iter()
             .enumerate()
             .flat_map(|(at, &first)| free[at + 1..].iter().map(move |&second| (first, second)))
         {
             let error = slots[first].ears.sum(slots[second].ears).error(target);
-            if error == 0 {
+            if error == 0 && !centered {
                 return Some((first, Some(second)));
             }
             if error >= least {
                 continue;
             }
-            least = error;
-            choice = Some((first, Some(second)));
+            let score = if centered && error <= ERROR_BUDGET {
+                (false, (distance(first) - distance(second)).abs(), error)
+            } else {
+                (true, 0, error)
+            };
+            if pair.is_none_or(|(best, _, _)| score < best) {
+                pair = Some((score, first, second));
+            }
         }
-        choice
+        pair.map_or(choice, |(_, first, second)| Some((first, Some(second))))
     }
 
     /// Keeps a track's middle slot powered when it carries no voice: a bare
