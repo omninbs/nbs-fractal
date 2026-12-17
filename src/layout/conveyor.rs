@@ -60,12 +60,12 @@ impl MultiConveyorLayout {
 
 forward_layout!(MultiConveyorLayout);
 
-// Layout: ConveyorLayout & Row
+// Layout: ConveyorLayout & RowLayout
 //
 // ++++++++++++============++++++++++++============++++++++++++============
 
 /// One track's single-row conveyor line.
-pub struct ConveyorLayout(Row);
+pub struct ConveyorLayout(RowLayout);
 
 impl ConveyorLayout {
     /// Builds one track's single-row conveyor line from its note stream.
@@ -93,7 +93,7 @@ impl ConveyorLayout {
         });
         let mut events = Events::new(notes.peekable(), RedStoneTick::MAX);
         let mut state = State::default();
-        let row = Row::try_from_events(&mut events, &mut state, repeater_coarse, None, true)?;
+        let row = RowLayout::try_from_events(&mut events, &mut state, repeater_coarse, None, true)?;
         Ok(Self(row))
     }
 }
@@ -104,14 +104,14 @@ forward_layout!(ConveyorLayout);
 ///
 /// Carries the cross-row [`State`] contract so multi-row wrapping can draw
 /// bounded rows sequentially without breaking a loop or losing parity.
-pub struct Row {
+pub struct RowLayout {
     /// The slices of this row in travel order.
-    slices: EvenlyArrangedCombinator<Slice>,
+    slices: EvenlyArrangedCombinator<SliceTemplate>,
     /// Whether this row travels south (`+z`) or north (`-z`).
     south_bound: bool,
 }
 
-impl Row {
+impl RowLayout {
     /// Draws up to `max_cols` slices from `events`, updating `state` in place
     /// for the next row.
     ///
@@ -156,7 +156,7 @@ impl Row {
     }
 
     /// The slices stored in this row, in travel order.
-    pub fn slices(&self) -> &[Slice] {
+    pub fn slices(&self) -> &[SliceTemplate] {
         self.slices.as_ref()
     }
 
@@ -176,7 +176,7 @@ impl Row {
     }
 }
 
-forward_layout!(Row, slices);
+forward_layout!(RowLayout, slices);
 
 // State machine: ConveyorError, State, Signal & Builder
 //
@@ -267,7 +267,7 @@ pub struct State {
 
 /// Stateful emitter driving one bounded or unbounded conveyor row.
 struct Builder<'a, I: Iterator> {
-    slices: Vec<Slice>,
+    slices: Vec<SliceTemplate>,
     events: &'a mut Events<I>,
     state: &'a mut State,
     coarse: RedStoneTick,
@@ -289,7 +289,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             }
         }
         if self.events.pending().is_some()
-            && let Some(Slice::Exit { next_wire, .. }) = self.slices.last_mut()
+            && let Some(SliceTemplate::Exit { next_wire, .. }) = self.slices.last_mut()
         {
             *next_wire = true;
         }
@@ -297,16 +297,17 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
     }
 
     /// Pushes one slice, patching a preceding `Exit`'s forward wire if needed.
-    fn push(&mut self, slice: Slice) {
+    fn push(&mut self, slice: SliceTemplate) {
         let connects_wire = matches!(
             slice,
-            Slice::WireNotes { .. }
-                | Slice::Entry {
+            SliceTemplate::WireNotes { .. }
+                | SliceTemplate::Entry {
                     prev_wire: true,
                     ..
                 }
         );
-        if connects_wire && let Some(Slice::Exit { next_wire, .. }) = self.slices.last_mut() {
+        if connects_wire && let Some(SliceTemplate::Exit { next_wire, .. }) = self.slices.last_mut()
+        {
             *next_wire = true;
         }
         self.slices.push(slice);
@@ -334,7 +335,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
         });
         if self.state.signal == Signal::Repeater && count <= 3 && !wants_loop_next {
             let notes = self.events.take_notes::<3>(count);
-            self.push(Slice::SinkNotes { notes });
+            self.push(SliceTemplate::SinkNotes { notes });
             self.state.signal = Signal::StrongBlock;
             self.state.chord_placed += count;
             return Ok(());
@@ -356,7 +357,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             }
         };
         let notes = self.events.take_notes::<2>(count);
-        self.push(Slice::WireNotes { notes });
+        self.push(SliceTemplate::WireNotes { notes });
         self.state.signal = Signal::Wire(next_power);
         self.state.chord_placed += count.min(2);
         Ok(())
@@ -391,7 +392,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
         }
 
         if self.strict && self.coarse == 1 && after_rep {
-            self.push(Slice::SinkNotes { notes: [None; 3] });
+            self.push(SliceTemplate::SinkNotes { notes: [None; 3] });
             self.state.signal = Signal::StrongBlock;
             return;
         }
@@ -409,7 +410,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
     /// Consumes `delay` waits and appends one inline repeater slice.
     fn emit_repeater(&mut self, delay: RedStoneTick) {
         self.events.take_waits(delay);
-        self.push(Slice::Repeater {
+        self.push(SliceTemplate::Repeater {
             delay,
             south_bound: self.south_bound,
         });
@@ -458,19 +459,19 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
         let south_bound = self.south_bound;
         let (entry, center, exit) = allocate_loop(len, delay, self.coarse, self.strict);
 
-        self.push(Slice::Entry {
+        self.push(SliceTemplate::Entry {
             note: entry_note,
             entry_east,
             prev_wire,
             south_bound,
         });
-        self.push(Slice::LoopNear {
+        self.push(SliceTemplate::LoopNear {
             entry_delay: entry[0],
             entry_east,
             south_bound,
         });
         for idx in 0..(len - 2) {
-            self.push(Slice::LoopMid {
+            self.push(SliceTemplate::LoopMid {
                 entry_lane: entry[idx + 1],
                 center_delay: center[len - 3 - idx],
                 exit_lane: exit[idx],
@@ -478,7 +479,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
                 south_bound,
             });
         }
-        self.push(Slice::LoopFar {
+        self.push(SliceTemplate::LoopFar {
             exit_delay: exit[len - 2],
             entry_east,
             south_bound,
@@ -489,7 +490,7 @@ impl<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>> Builder<'_, I> {
             Some((0, _)) => Some(self.events.take_note()),
             _ => None,
         };
-        self.push(Slice::Exit {
+        self.push(SliceTemplate::Exit {
             note,
             entry_east,
             next_wire: false,
@@ -591,13 +592,13 @@ fn expand_outer_lane(
     }
 }
 
-// Template: Slice
+// Template: SliceTemplate
 //
 // ++++++++++++============++++++++++++============++++++++++++============
 
 /// One 1-block (`3 × 3 × 1`) column slice of a conveyor row.
 #[derive(Clone, Copy)]
-pub enum Slice {
+pub enum SliceTemplate {
     /// Center spine with `y = 2` wire and up to two side note blocks.
     WireNotes {
         /// Side notes `[x = 0, x = 2]`.
@@ -672,7 +673,7 @@ pub enum Slice {
     },
 }
 
-impl Slice {
+impl SliceTemplate {
     /// Straight north-south wire (`east = none, west = none`).
     fn straight_wire() -> BlockState {
         use WireConn::{Idle, Side};
@@ -732,9 +733,9 @@ impl Slice {
     }
 }
 
-impl Layout for Slice {
+impl Layout for SliceTemplate {
     fn block_at(&self, pos: BlockPos) -> Option<BlockState> {
-        use {Facing::*, Slice::*, WireConn::*};
+        use {Facing::*, SliceTemplate::*, WireConn::*};
         let rep = |d: RedStoneTick, south: bool| {
             repeater(
                 d.to_string(),
@@ -870,7 +871,7 @@ impl Layout for Slice {
     /// The blocks this slice can draw: its circuitry, targets, wires, and one
     /// note and instrument block per stored tone.
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
-        use {Facing::*, Slice::*, WireConn::*};
+        use {Facing::*, SliceTemplate::*, WireConn::*};
         let rep = |d: RedStoneTick, south: bool| {
             repeater(
                 d.to_string(),
