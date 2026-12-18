@@ -67,6 +67,42 @@ mod base {
             self.size().contains(pos)
         }
 
+        /// Tests whether every repeater and comparator in this layout respects
+        /// `coarse`.
+        ///
+        /// Repeater delays are `1..=4` and at most `coarse`; comparators count
+        /// as delay 1. A repeater or comparator whose output does not enter
+        /// another repeater or comparator needs delay `< coarse` if fed by one,
+        /// per the MCJE-only terminal-repeater rule. Invalid properties fail.
+        fn obeys_coarse(&self, coarse: u32) -> bool {
+            let is_repeater_or_comparator = |pos| {
+                matches!(
+                    self.get_block(pos).map(|b| b.name).as_deref(),
+                    Some("minecraft:repeater" | "minecraft:comparator")
+                )
+            };
+            self.size().cartesian_positions().all(|pos| {
+                let BlockState { name, properties } = self.get_block_or_air(pos);
+                let delay = match name.as_ref() {
+                    "minecraft:repeater" => properties.get("delay").and_then(|d| d.parse().ok()),
+                    "minecraft:comparator" => Some(1),
+                    _ => return true,
+                };
+                let Some(d @ 1..=4) = delay else { return false };
+                // Mojang quirk: `facing` names the input side, not the pointing side.
+                let back = match properties.get("facing").map(AsRef::as_ref) {
+                    Some("north") => BlockPos::new(0, 0, -1),
+                    Some("south") => BlockPos::new(0, 0, 1),
+                    Some("east") => BlockPos::new(1, 0, 0),
+                    Some("west") => BlockPos::new(-1, 0, 0),
+                    _ => return false,
+                };
+                let front = is_repeater_or_comparator(pos - back);
+                let fed = is_repeater_or_comparator(pos + back);
+                d <= coarse && (front || !fed || d < coarse)
+            })
+        }
+
         /// Adds every block state this instance owns to `out`: every state that
         /// [`block_at`](Self::block_at) can return, empty cells counted as air.
         ///
