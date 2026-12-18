@@ -4,6 +4,7 @@
 
 use litematica::model::document::Document;
 use litematica::task::decompress::gzip_with_limit;
+use nbs_fractal::layout::blocks::ToneBlocks;
 use nbs_fractal::layout::compact::CompactLayout;
 use nbs_fractal::layout::conveyor::{
     ConveyorError, ConveyorLayout, MultiConveyorLayout, RowLayout,
@@ -117,10 +118,11 @@ fn verify_row(
                 prev_repeater = false;
                 i += 1;
             }
-            SliceTemplate::Entry {
+            SliceTemplate::Ramp {
                 note,
                 entry_east,
-                prev_wire,
+                up: false,
+                wire: prev_wire,
                 ..
             } => {
                 if prev_wire {
@@ -131,13 +133,14 @@ fn verify_row(
                 if let Some(t) = note {
                     played.entry(tick).or_default().push(t);
                 }
-                let SliceTemplate::LoopNear {
-                    entry_delay,
+                let SliceTemplate::LoopTurn {
+                    delay: entry_delay,
                     entry_east: ne,
+                    far: false,
                     ..
                 } = slices[i + 1]
                 else {
-                    panic!("Entry must be followed by LoopNear");
+                    panic!("entry Ramp must be followed by near LoopTurn");
                 };
                 assert_eq!(ne, entry_east);
 
@@ -159,13 +162,14 @@ fn verify_row(
                     exit_lane.push(xl);
                     j += 1;
                 }
-                let SliceTemplate::LoopFar {
-                    exit_delay,
+                let SliceTemplate::LoopTurn {
+                    delay: exit_delay,
                     entry_east: fe,
+                    far: true,
                     ..
                 } = slices[j]
                 else {
-                    panic!("LoopMid must be followed by LoopFar");
+                    panic!("LoopMid must be followed by far LoopTurn");
                 };
                 assert_eq!(fe, entry_east);
                 exit_lane.push(exit_delay);
@@ -203,13 +207,14 @@ fn verify_row(
                     + exit_lane.iter().sum::<RedStoneTick>();
                 tick += loop_delay;
 
-                let SliceTemplate::Exit {
+                let SliceTemplate::Ramp {
                     note,
                     entry_east: xe,
+                    up: true,
                     ..
                 } = slices[j + 1]
                 else {
-                    panic!("LoopFar must be followed by Exit");
+                    panic!("far LoopTurn must be followed by ascending Ramp");
                 };
                 assert_eq!(xe, entry_east);
                 if let Some(t) = note {
@@ -289,16 +294,21 @@ fn matches_conveyor_litematic_32rt_loop_geometry() {
     ));
     assert!(matches!(
         row.slices()[1],
-        SliceTemplate::Entry {
+        SliceTemplate::Ramp {
             note: Some(_),
-            prev_wire: false,
+            up: false,
+            wire: false,
             entry_east: true,
             ..
         }
     ));
     assert!(matches!(
         row.slices()[2],
-        SliceTemplate::LoopNear { entry_delay: 4, .. }
+        SliceTemplate::LoopTurn {
+            delay: 4,
+            far: false,
+            ..
+        }
     ));
     assert!(matches!(
         row.slices()[3],
@@ -320,13 +330,18 @@ fn matches_conveyor_litematic_32rt_loop_geometry() {
     ));
     assert!(matches!(
         row.slices()[5],
-        SliceTemplate::LoopFar { exit_delay: 4, .. }
+        SliceTemplate::LoopTurn {
+            delay: 4,
+            far: true,
+            ..
+        }
     ));
     assert!(matches!(
         row.slices()[6],
-        SliceTemplate::Exit {
+        SliceTemplate::Ramp {
             note: Some(_),
-            next_wire: true,
+            up: true,
+            wire: true,
             ..
         }
     ));
@@ -502,8 +517,9 @@ fn bounded_row_closing_preserves_turn_priority_and_exit_wire() {
     assert_eq!(row.slices().len(), 7);
     assert!(matches!(
         row.slices()[6],
-        SliceTemplate::Exit {
-            next_wire: true,
+        SliceTemplate::Ramp {
+            up: true,
+            wire: true,
             ..
         }
     ));
@@ -631,12 +647,13 @@ fn northbound_loop_matches_conveyor_litematic_block_states() {
 #[test]
 fn empty_and_litematic_round_trip() {
     let empty: Vec<(RedStoneTick, Tone)> = Vec::new();
-    let layout = ConveyorLayout::new(empty, None);
+    let layout = ConveyorLayout::new(empty, None, None, 0);
     assert_eq!(layout.size().x, 0);
 
     let track1 = vec![(0, tone(0)), (32, tone(1)), (35, tone(2))];
     let track2 = vec![(5, tone(3)), (40, tone(4)), (40, tone(5))];
-    let multi = MultiConveyorLayout::new([(track1, None), (track2, NonZero::new(4))], true);
+    let multi =
+        MultiConveyorLayout::new([(track1, None), (track2, NonZero::new(4))], None, 0, true);
     let mut bytes = Vec::new();
     multi
         .as_litematic(
@@ -677,8 +694,9 @@ fn prefix_repeater_saves_one_column_just_above_loop_capacity() {
     ));
     assert!(matches!(
         row.slices()[4],
-        SliceTemplate::Entry {
-            prev_wire: false,
+        SliceTemplate::Ramp {
+            up: false,
+            wire: false,
             ..
         }
     ));
@@ -738,7 +756,7 @@ fn pseudo_random_song_stress_and_sparse_density_win() {
 
     // On sparse long-delay tracks, Conveyor beats Compact substantially (approaching 1/3 as gap grows)
     let sparse_48: Vec<_> = (0..20).map(|i| (i * 48, tone(i as u8))).collect();
-    let conv_48 = ConveyorLayout::new(sparse_48.iter().copied(), None);
+    let conv_48 = ConveyorLayout::new(sparse_48.iter().copied(), None, None, 0);
     let comp_48 = CompactLayout::new(Playable::new(sparse_48.iter().copied(), &[]), None, None, 0);
     assert!(
         conv_48.size().z * 3 < comp_48.size().z * 2,
@@ -748,7 +766,7 @@ fn pseudo_random_song_stress_and_sparse_density_win() {
     );
 
     let sparse_96: Vec<_> = (0..20).map(|i| (i * 96, tone(i as u8))).collect();
-    let conv_96 = ConveyorLayout::new(sparse_96.iter().copied(), None);
+    let conv_96 = ConveyorLayout::new(sparse_96.iter().copied(), None, None, 0);
     let comp_96 = CompactLayout::new(Playable::new(sparse_96.iter().copied(), &[]), None, None, 0);
     assert!(
         conv_96.size().z * 2 < comp_96.size().z,
@@ -762,11 +780,13 @@ fn pseudo_random_song_stress_and_sparse_density_win() {
 fn chord_overflow_returns_clear_track_and_tick_error() {
     // 30 simultaneous notes after a repeater fit the 15-block wire limit exactly.
     let ok_30: Vec<_> = (0..30).map(|i| (0, tone(i))).collect();
-    assert!(ConveyorLayout::try_new(ok_30, None).is_ok());
+    assert!(ConveyorLayout::try_new(ok_30, None, None, 0).is_ok());
 
     // 31 simultaneous notes on track 1 at tick 0 must return ChordOverflow, not panic.
     let err_31: Vec<_> = (0..31).map(|i| (0, tone(i))).collect();
-    let err = ConveyorLayout::try_new(err_31, None).err().unwrap();
+    let err = ConveyorLayout::try_new(err_31, None, None, 0)
+        .err()
+        .unwrap();
     assert_eq!(
         err,
         ConveyorError::ChordOverflow {
@@ -782,7 +802,7 @@ fn chord_overflow_returns_clear_track_and_tick_error() {
     // Multi-track: track 2 overflowing at tick 12 with 32 notes reports track=1, tick=12.
     let trk1 = vec![(0, tone(0)), (12, tone(1))];
     let trk2: Vec<_> = (0..32).map(|i| (12, tone(i))).collect();
-    let err = MultiConveyorLayout::try_new([(trk1, None), (trk2, None)], false)
+    let err = MultiConveyorLayout::try_new([(trk1, None), (trk2, None)], None, 0, false)
         .err()
         .unwrap();
     assert_eq!(
@@ -800,7 +820,9 @@ fn chord_overflow_returns_clear_track_and_tick_error() {
     // Post-Exit wire starts at strength 14 -> max 27 notes (1 on Exit + 13*2 on WireNotes).
     let mut after_exit = vec![(0, tone(0))];
     after_exit.extend((0..28).map(|i| (30, tone(i))));
-    let err = ConveyorLayout::try_new(after_exit, None).err().unwrap();
+    let err = ConveyorLayout::try_new(after_exit, None, None, 0)
+        .err()
+        .unwrap();
     assert_eq!(
         err,
         ConveyorError::ChordOverflow {
@@ -814,7 +836,7 @@ fn chord_overflow_returns_clear_track_and_tick_error() {
     // Splitting 31 notes into 16 + 15 across two tracks succeeds cleanly.
     let half_a: Vec<_> = (0..16).map(|i| (0, tone(i))).collect();
     let half_b: Vec<_> = (16..31).map(|i| (0, tone(i))).collect();
-    assert!(MultiConveyorLayout::try_new([(half_a, None), (half_b, None)], false).is_ok());
+    assert!(MultiConveyorLayout::try_new([(half_a, None), (half_b, None)], None, 0, false).is_ok());
 
     // Bounded multi-row (max_cols = 2): 31-note overflow must report 31/30, not 1/0.
     let err_31: Vec<_> = (0..31).map(|i| (0, tone(i))).collect();
@@ -852,7 +874,7 @@ fn filters_out_of_range_keys_and_custom_instruments() {
             key: Key::try_from(0).unwrap(),
         },
     ));
-    let layout = ConveyorLayout::try_new(mixed, None).unwrap();
+    let layout = ConveyorLayout::try_new(mixed, None, None, 0).unwrap();
     let nb_count = layout
         .size()
         .cartesian_positions()
@@ -869,7 +891,7 @@ fn filters_out_of_range_keys_and_custom_instruments() {
             key: Key::try_from(45).unwrap(),
         },
     )];
-    let empty = ConveyorLayout::try_new(custom, None).unwrap();
+    let empty = ConveyorLayout::try_new(custom, None, None, 0).unwrap();
     assert_eq!(empty.size().x, 0);
 }
 
@@ -908,7 +930,7 @@ fn dense_short_delay_stacking_and_multi_row_overflow_counts() {
     for c in 0..30 {
         notes.push((3, tone(c))); // back-to-back 30-note chord 1rt later!
     }
-    let layout = ConveyorLayout::try_new(notes, NonZero::new(4)).unwrap();
+    let layout = ConveyorLayout::try_new(notes, NonZero::new(4), None, 0).unwrap();
     let nb_count = layout
         .size()
         .cartesian_positions()
@@ -967,4 +989,61 @@ fn dense_short_delay_stacking_and_multi_row_overflow_counts() {
             limit: 27,
         })
     );
+}
+
+#[test]
+fn folded_rows_preserve_notes_and_obey_coarse() {
+    // Mixed ranges exercise loops, short chords, and row boundaries.
+    let gaps = [1, 2, 3, 6, 24, 32, 5, 18, 35, 1, 4, 45, 2, 16, 24];
+    let mut notes = Vec::new();
+    let mut tick = 0u32;
+    for (group, &gap) in gaps.iter().enumerate() {
+        for note in 0..(group % 5 + 1) {
+            notes.push((tick, tone((group + note) as u8)));
+        }
+        tick += gap;
+    }
+    let mut expected: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for &(_, note) in &notes {
+        let state = note.note_block_state().unwrap();
+        let key = (
+            state.properties["instrument"].to_string(),
+            state.properties["note"].to_string(),
+        );
+        *expected.entry(key).or_insert(0) += 1;
+    }
+
+    for coarse in 1..=5u32 {
+        for wrap in [1usize, 2, 5, 16] {
+            for gap in [0u32, 1, 2] {
+                let layout = ConveyorLayout::new(
+                    notes.iter().copied(),
+                    NonZero::new(coarse),
+                    Some(NonZero::new(wrap).unwrap()),
+                    gap,
+                );
+                assert!(
+                    layout.obeys_coarse(coarse),
+                    "folded conveyor violated coarse={coarse} at wrap={wrap}, gap={gap}"
+                );
+                assert_eq!(layout.size().y, 3);
+                assert_eq!(layout.size().z, wrap as u32 + 2);
+                let mut got: BTreeMap<(String, String), usize> = BTreeMap::new();
+                for pos in layout.size().cartesian_positions() {
+                    let state = layout.get_block_or_air(pos);
+                    if state.name == "minecraft:note_block" {
+                        let key = (
+                            state.properties["instrument"].to_string(),
+                            state.properties["note"].to_string(),
+                        );
+                        *got.entry(key).or_insert(0) += 1;
+                    }
+                }
+                assert_eq!(
+                    got, expected,
+                    "notes changed at coarse={coarse} wrap={wrap} gap={gap}"
+                );
+            }
+        }
+    }
 }

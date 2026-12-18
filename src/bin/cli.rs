@@ -117,7 +117,7 @@ impl Compact {
 ///
 /// Folds long waits into 3-wide target-block serpentine loops while keeping
 /// short waits inline, trading short-delay density for up to 12 rt per block
-/// on long waits.
+/// on long waits. Optionally folds column slices into serpentine rows.
 #[derive(clap::Args)]
 struct Conveyor {
     /// Path to input NBS file
@@ -125,9 +125,15 @@ struct Conveyor {
     /// Path to output litematic file
     #[arg(default_value = "out/generated_conveyor.litematic")]
     output: String,
+    /// Max slices per row before wrapping (0 = no wrap)
+    #[arg(short, long, default_value_t = 0)]
+    wrap: usize,
     /// Repeater delay coarseness 1-4 (0 = unlimited)
     #[arg(short, long, default_value_t = 0)]
     coarse: u32,
+    /// Block spacing between adjacent rows (0 = interlocked)
+    #[arg(short, long, default_value_t = 0)]
+    gap: u32,
     /// Add a full floor platform below the build
     #[arg(short, long)]
     full_floor: bool,
@@ -157,7 +163,12 @@ impl Conveyor {
                     Playable::new(notes, layers).map(|(pos, note)| (pos.into_tick(), note.tone));
                 (notes, coarse)
             });
-        let layout = match MultiConveyorLayout::try_new(tracks, self.full_floor) {
+        let layout = match MultiConveyorLayout::try_new(
+            tracks,
+            NonZero::new(self.wrap),
+            self.gap,
+            self.full_floor,
+        ) {
             Ok(layout) => layout,
             Err(err) => {
                 eprintln!("Error: {err}");
