@@ -186,6 +186,118 @@ impl<L> AsRef<[L]> for EvenlyArrangedCombinator<L> {
     }
 }
 
+// SpreadCombinator
+//
+// ++++++++++++============++++++++++++============++++++++++++============
+
+/// Spreads sub-layouts over `span` with discrete spacing: item `i` sits at its
+/// rounded share, first at the origin and last at `span`. Any vector works; an
+/// empty arrangement covers nothing.
+pub struct SpreadCombinator<L> {
+    items: Vec<L>,
+    /// First-to-last anchor vector.
+    span: BlockPos,
+    /// Least anchor-space corner added to world positions.
+    origin: BlockPos,
+    /// Largest item size on each axis.
+    extent: BlockPos,
+    /// Bounding box size.
+    size: BlockSize,
+}
+
+impl<L: Layout> SpreadCombinator<L> {
+    /// Places `items` over `span`; an empty span overlays them.
+    pub fn new<I>(items: I, span: BlockPos) -> Self
+    where
+        I: IntoIterator<Item = L>,
+    {
+        let items = Vec::from_iter(items);
+        let count = items.len();
+        let (origin, far, extent) = items.iter().enumerate().fold(
+            (BlockPos::ORIGIN, BlockPos::ORIGIN, BlockPos::ORIGIN),
+            |(origin, far, extent), (i, item)| {
+                let (size, anchor) = (signed(item.size()), Self::anchor(i, count, span));
+                (origin.min(anchor), far.max(anchor + size), extent.max(size))
+            },
+        );
+        Self {
+            items,
+            span,
+            origin,
+            extent,
+            size: size_of(far - origin),
+        }
+    }
+
+    /// Rounded anchor of item `index` among `count` over `span`.
+    pub fn anchor(index: usize, count: usize, span: BlockPos) -> BlockPos {
+        let gaps = count.saturating_sub(1);
+        let step = u64::try_from(index.min(gaps)).unwrap();
+        let gaps = u64::try_from(gaps).unwrap();
+        let axis = |value: i32| -> i32 {
+            let distance = if value == 0 || gaps == 0 {
+                0
+            } else {
+                let far = (2 * step * u64::from(value.unsigned_abs()) + gaps - 1) / (2 * gaps);
+                i32::try_from(far).expect("spread share exceeds BlockPos")
+            };
+            if value < 0 { -distance } else { distance }
+        };
+        BlockPos::new(axis(span.x), axis(span.y), axis(span.z))
+    }
+
+    /// Index range whose unsigned anchor distance lies in `[low, high]`.
+    fn bounds(count: usize, span: u32, low: i64, high: i64) -> (usize, usize) {
+        let gaps = count.saturating_sub(1) as i64;
+        let span = i64::from(span);
+        if gaps == 0 || span == 0 {
+            return (0, if low > 0 || high < 0 { 0 } else { count });
+        }
+        let first = (2 * gaps * low - gaps + 2 * span).div_euclid(2 * span);
+        let last = (2 * gaps * high + gaps).div_euclid(2 * span) + 1;
+        let first = first.clamp(0, gaps + 1) as usize;
+        let last = last.clamp(0, gaps + 1) as usize;
+        (first, last)
+    }
+}
+
+impl<L: Layout> Layout for SpreadCombinator<L> {
+    fn block_at(&self, pos: BlockPos) -> Option<BlockState> {
+        let count = self.items.len();
+        let anchor_pos = pos + self.origin;
+        let (mut first, mut last) = (0, count);
+        for (span, pos, extent) in [
+            (self.span.x, anchor_pos.x, self.extent.x),
+            (self.span.y, anchor_pos.y, self.extent.y),
+            (self.span.z, anchor_pos.z, self.extent.z),
+        ] {
+            let low = i64::from(pos - extent + 1);
+            let high = i64::from(pos);
+            let (low, high) = if span >= 0 {
+                (low, high)
+            } else {
+                (-high, -low)
+            };
+            let (start, end) = Self::bounds(count, span.unsigned_abs(), low, high);
+            first = first.max(start);
+            last = last.min(end);
+        }
+        (first..last).find_map(|i| {
+            let anchor = Self::anchor(i, count, self.span);
+            self.items[i].get_block(anchor_pos - anchor)
+        })
+    }
+
+    fn size(&self) -> BlockSize {
+        self.size
+    }
+
+    /// The union of every item's palette.
+    fn block_palette(&self, out: &mut HashSet<BlockState>) {
+        self.items.iter().for_each(|item| item.block_palette(out));
+    }
+}
+
 // OverlaidCombinator
 //
 // ++++++++++++============++++++++++++============++++++++++++============
