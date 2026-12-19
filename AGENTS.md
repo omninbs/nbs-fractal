@@ -1,12 +1,16 @@
 # AGENTS.md
 
-## Commit Messages
+## Preferences
 
-The format is `<type>: <description>`: one line, in English, imperative mood, no more than 50 characters, no trailing punctuation.
+- Write in ASCII: a typographic glyph becomes its ASCII equivalent, and a dash never serves as punctuation.
 
-Common `<type>` values: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `revert`...
+## Models
 
-Example: `fix: keep wrapped linear rows one fixed size`
+- Model first: a feature finds the model it belongs to, and logic with no model behind it is a design bug, not a shortcut.
+- One concern per model, one copy of its rule: the model states its contract and enforces it at its border, so no caller re-checks.
+- A feature reuses, extends or reshapes a model, never answers the same question with a parallel structure; reshaping is a refactor that lands in the model itself.
+- The model follows the phenomenon, not its callers: when a feature will not fit, the model is wrong, so fix it everywhere at once.
+- Rules derive design, and design feeds back into the rules: a derived case exposes a missing capability or concept, which reshapes the model and its rules instead of becoming a one-off exception.
 
 ## Version Control
 
@@ -15,6 +19,15 @@ Example: `fix: keep wrapped linear rows one fixed size`
 - README commands use interval syntax, e.g. `--version ">=0.1.2, <0.2.0"`.
 - Do not add tests unless the user explicitly asks for them.
 - Tests written to check a change are temporary: delete them before committing.
+
+### Commit Messages
+
+- Write only one short subject line, no more than 50 characters.
+- Do not end the subject line with any punctuation.
+- Use a clear imperative mood.
+- Write commit messages in English.
+- Use the format `<type>: <description>`, e.g. `fix: keep wrapped linear rows one fixed size`.
+- Common `<type>` values: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `revert`.
 
 ## Code Style
 
@@ -26,7 +39,7 @@ Example: `fix: keep wrapped linear rows one fixed size`
 - A doc comment opens with a single summary paragraph describing purpose and use, without implementation detail.
 - Order declarations from abstract to concrete, so a reader meets an idea before the code that serves it; a section that only supports an earlier one comes after it.
 
-## Import Statements
+### Import Statements
 
 Goal: imports must survive `cargo fmt` unwrapped, in the fewest possible lines.
 
