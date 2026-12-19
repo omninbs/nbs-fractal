@@ -8,13 +8,13 @@
 use super::blocks::{Facing, WireConn, chain_block, inst_block, note_block, repeater};
 use super::blocks::{target, wire_state};
 use super::compose::{ClippedCombinator, EvenlyArrangedCombinator};
-use super::compose::{OverlaidCombinator, WithFloorCombinator};
+use super::compose::{OverlaidCombinator, SpreadCombinator, WithFloorCombinator};
 use super::{Events, Layout};
 use crate::{BlockPos, BlockSize, BlockState, RedStoneTick, forward_layout, playable::Sound};
 use SliceTemplate::{LoopMid, LoopTurn, Ramp, Repeater, SinkNotes, WireNotes};
 use WireConn::{Idle, Side, Up};
 use rsnbs::note::Tone;
-use std::{collections::HashSet, error::Error, fmt, num::NonZero};
+use std::{collections::HashSet, error::Error, fmt, iter::once, num::NonZero};
 
 // Shell: MultiConveyorLayout
 //
@@ -74,9 +74,7 @@ forward_layout!(MultiConveyorLayout);
 // ++++++++++++============++++++++++++============++++++++++++============
 
 /// One track's conveyor line, folded into serpentine rows.
-pub struct ConveyorLayout(
-    ClippedCombinator<EvenlyArrangedCombinator<OverlaidCombinator<Turn, RowLayout>>>,
-);
+pub struct ConveyorLayout(ClippedCombinator<SpreadCombinator<OverlaidCombinator<Turn, RowLayout>>>);
 
 impl ConveyorLayout {
     /// Builds one track's conveyor line from its note stream; panics on overflow.
@@ -96,75 +94,64 @@ impl ConveyorLayout {
         wrap: Option<NonZero<usize>>,
         gap: u32,
     ) -> Result<Self, ConveyorError> {
-        let notes = notes
-            .into_iter()
-            .filter_map(|(tick, note)| (tick, note.into()).with_layer(&[]));
-        let mut events = Events::new(notes.peekable(), RedStoneTick::MAX);
-        let mut state = State::default();
-        let mut rows = Vec::new();
-        while wrap.is_none() || events.pending().is_some() {
-            let south = rows.len().is_multiple_of(2);
-            state.z_odd = wrap.is_some_and(|l| !south && (l.get() - 1) % 2 == 1);
-            let row = RowLayout::try_from_events(&mut events, &mut state, coarse, wrap, south)?;
-            if row.is_empty() {
-                break;
-            }
-            rows.push(row);
-            if wrap.is_none() {
-                break;
-            }
-        }
-        let limit = match wrap {
-            Some(l) => u32::try_from(l.get()).expect("wrap length exceeds u32"),
-            None => rows.first().map_or(0, |row| {
-                u32::try_from(row.len()).expect("row length exceeds u32")
-            }),
-        };
-        let pitch = i32::try_from(gap)
-            .ok()
-            .and_then(|g| g.checked_add(3))
-            .expect("row pitch exceeds i32");
-        let limit_i = i32::try_from(limit).expect("wrap length exceeds i32");
-        let size = BlockSize::new((pitch + 2) as u32, 3, limit + 2);
-        let mut prev = None;
-        let mut strips = Vec::new();
-        for row in rows.into_iter() {
+        let rows = RowLayout::fold(notes, coarse, wrap)?;
+        let max_rows = rows.len();
+        Ok(Self::from_rows(rows, wrap, max_rows, gap))
+    }
+
+    /// Lays already-folded `rows` over `max_rows` slots at `gap` blocks apart.
+    ///
+    /// Panics if a row is empty, `rows` outnumber `max_rows`, or the spread
+    /// exceeds `BlockPos`.
+    pub fn from_rows(
+        rows: Vec<RowLayout>,
+        wrap: Option<NonZero<usize>>,
+        max_rows: usize,
+        gap: u32,
+    ) -> Self {
+        assert!(rows.iter().all(|row| !row.is_empty()), "empty conveyor row");
+        assert!(rows.len() <= max_rows, "rows exceed max_rows");
+        let limit = wrap.map_or_else(|| rows.first().map_or(0, RowLayout::len), NonZero::get);
+        let limit = u32::try_from(limit).expect("wrap length exceeds u32");
+        let limit_i: i32 = limit.try_into().expect("wrap length exceeds i32");
+        let pitch = gap.checked_add(3).expect("row pitch exceeds u32");
+        let slots = u32::try_from(max_rows.saturating_sub(1)).expect("row count exceeds u32");
+        let columns = pitch.checked_mul(slots).expect("row spread exceeds u32");
+        let span_x: i32 = columns.try_into().expect("row spread exceeds BlockPos");
+        let span = BlockPos::new(span_x, 0, 0);
+        let depth = limit.checked_add(2).expect("wrap length exceeds u32");
+
+        let count = rows.len();
+        let share = |i| SpreadCombinator::<RowLayout>::anchor(i, count, span).x;
+        let anchors: Vec<_> = (0..count).map(share).collect();
+        let base: i32 = pitch.try_into().expect("row pitch exceeds i32");
+        let diff = |p: &[i32]| p[1] - p[0];
+        let max_step = anchors.windows(2).map(diff).max().unwrap_or(base);
+        // A strip is the final layout shifted right by `row_x`: the widest
+        // turn starts one column past the previous row's center, so this leaves
+        // room for it inside the strip. Clipping `row_x` restores final x.
+        let row_x = max_step - 1;
+        let strip_width = u32::try_from(max_step).expect("row spacing exceeds u32") + 2;
+        let size = BlockSize::new(strip_width, 3, depth);
+
+        let mut previous = None;
+        let steps = once(max_step).chain(anchors.windows(2).map(diff));
+        let strips = rows.into_iter().zip(steps).map(|(row, step)| {
             let south = row.south_bound();
-            let origin_z = if south {
-                1
-            } else {
-                limit_i + 1 - row.len() as i32
-            };
-            let end = row.slices().last().map(slice_link);
-            let (pv, po, ps) = prev.unwrap_or((Idle, Idle, false));
-            let first = row.slices().first().expect("row is non-empty");
-            let (cv, co, cs) = slice_link(first);
-            let width = (pitch + 1 - ps as i32 - cs as i32) as u32;
-            let z = if south { 0 } else { limit_i + 1 };
-            let mut wires = Vec::new();
-            for lx in 0..width {
-                let (first, last) = (lx == 0, lx + 1 == width);
-                let west = if first { po } else { Side };
-                let east = if last { co } else { Side };
-                let v = if first { pv } else { Idle };
-                let v = if last && !first { cv } else { v };
-                let north = if south { Idle } else { v };
-                let south_v = if south { v } else { Idle };
-                wires.push(wire_state(west, east, north, south_v, "0"));
-            }
-            let strip = OverlaidCombinator::new(
-                BlockPos::new(ps as i32, 0, z),
-                Turn { wires },
-                BlockPos::new(pitch - 1, 0, origin_z),
-                row,
-                size,
-            );
-            strips.push(strip);
-            prev = end;
-        }
-        let arranged = EvenlyArrangedCombinator::new(strips, BlockPos::new(pitch, 0, 0));
-        let clipped = ClippedCombinator::new(arranged, BlockPos::new(pitch - 1, 0, 0));
-        Ok(Self(clipped))
+            let turn_z = if south { 0 } else { limit_i + 1 };
+            let row_len = i32::try_from(row.len()).expect("row length exceeds i32");
+            let origin_z = if south { 1 } else { turn_z - row_len };
+            let (first, last) = (row.slices()[0], row.slices()[row.len() - 1]);
+            let turn_x = row_x + 1 - step;
+            let distance = u32::try_from(step).expect("row spacing exceeds u32");
+            let turn = Turn::new(distance, south, turn_z, previous, first);
+            previous = Some(last);
+            let turn_anchor = BlockPos::new(turn_x, 0, turn_z);
+            let row_anchor = BlockPos::new(row_x, 0, origin_z);
+            OverlaidCombinator::new(turn_anchor, turn, row_anchor, row, size)
+        });
+        let spread = SpreadCombinator::new(strips, span);
+        Self(ClippedCombinator::new(spread, BlockPos::new(row_x, 0, 0)))
     }
 }
 forward_layout!(ConveyorLayout);
@@ -176,6 +163,36 @@ pub struct RowLayout {
 }
 
 impl RowLayout {
+    /// Folds `notes` into serpentine rows of at most `wrap` slices each.
+    ///
+    /// Rows alternate direction; a northbound row resets its slice parity from
+    /// `wrap` so loop lanes keep matching world z parity.
+    pub fn fold<I: IntoIterator<Item = (RedStoneTick, T)>, T: Into<Tone>>(
+        notes: I,
+        coarse: Option<NonZero<RedStoneTick>>,
+        wrap: Option<NonZero<usize>>,
+    ) -> Result<Vec<Self>, ConveyorError> {
+        let notes = notes
+            .into_iter()
+            .filter_map(|(tick, note)| (tick, note.into()).with_layer(&[]));
+        let mut events = Events::new(notes.peekable(), RedStoneTick::MAX);
+        let mut state = State::default();
+        let mut rows = Vec::new();
+        while wrap.is_none() || events.pending().is_some() {
+            let south = rows.len().is_multiple_of(2);
+            state.z_odd = wrap.is_some_and(|l| !south && (l.get() - 1) % 2 == 1);
+            let row = Self::try_from_events(&mut events, &mut state, coarse, wrap, south)?;
+            if row.is_empty() {
+                break;
+            }
+            rows.push(row);
+            if wrap.is_none() {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+
     /// Draws up to `max_cols` slices from `events`; panics on overflow.
     pub fn from_events<I: Iterator<Item = (RedStoneTick, T)>, T: Into<Tone>>(
         events: &mut Events<I>,
@@ -257,27 +274,110 @@ impl Layout for RowLayout {
     }
 }
 
+/// A horizontal wire bridge from one row's center column to the next.
+///
+/// Its box always spans both row centers, so its width is the anchor distance
+/// plus one. Only the endpoint matching the boundary parity can be linked:
+/// odd boundaries link the previous row's exit, even boundaries link the
+/// current row's entry. A linked end hides its outermost column without
+/// shrinking the box.
 struct Turn {
-    wires: Vec<BlockState>,
+    /// Vertical connection from the previous row; `Idle` means horizontal.
+    from: WireConn,
+    /// Vertical connection into the current row; `Idle` means horizontal.
+    into: WireConn,
+    /// Center-to-center width, both center columns included.
+    width: u32,
+    /// Direction the current row travels.
+    south: bool,
+    /// Linked end: `Some(true)` from the previous row, `Some(false)` into the
+    /// current row, `None` when neither end is linked.
+    linked: Option<bool>,
+}
+
+impl Turn {
+    /// Builds a bridge whose row centers are `distance` apart.
+    ///
+    /// `boundary_z` is the bridge's z coordinate; its parity selects which
+    /// endpoint can link: the previous row's exit on an odd boundary, or the
+    /// current row's entry on an even one. `previous` is the last slice of the
+    /// row before the bridge, absent for the first row; `current` is the first
+    /// slice of the row it enters.
+    fn new(
+        distance: u32,
+        south: bool,
+        boundary_z: i32,
+        previous: Option<SliceTemplate>,
+        current: SliceTemplate,
+    ) -> Self {
+        let (from, from_linked) = previous.map_or((Idle, false), Self::link);
+        let (into, into_linked) = Self::link(current);
+        let linked = match (from_linked, into_linked, boundary_z % 2 != 0) {
+            (false, false, _) => None,
+            (true, false, true) => Some(true),
+            (false, true, false) => Some(false),
+            _ => panic!("turn linkage does not match boundary parity"),
+        };
+        Self {
+            from,
+            into,
+            width: distance + 1,
+            south,
+            linked,
+        }
+    }
+
+    fn link(slice: SliceTemplate) -> (WireConn, bool) {
+        match slice {
+            Ramp { turn_linked, .. } if turn_linked => (Side, true),
+            WireNotes { .. } | Ramp { up: true, .. } | Ramp { wire: true, .. } => (Up, false),
+            Repeater { .. } | LoopMid { .. } => (Side, false),
+            _ => (Idle, false),
+        }
+    }
+
+    fn wire_bounds(&self) -> (u32, u32) {
+        let start = u32::from(self.linked == Some(true));
+        let end = self.width - u32::from(self.linked == Some(false));
+        (start, end)
+    }
+
+    fn wire(&self, first: bool, last: bool) -> BlockState {
+        let horizontal = |v| if v == Idle { Side } else { Idle };
+        let west = if first { horizontal(self.from) } else { Side };
+        let east = if last { horizontal(self.into) } else { Side };
+        let v = if first { self.from } else { Idle };
+        let v = if last && !first { self.into } else { v };
+        let (north, south_conn) = if self.south { (Idle, v) } else { (v, Idle) };
+        wire_state(west, east, north, south_conn, "0")
+    }
 }
 
 impl Layout for Turn {
     fn block_at(&self, pos: BlockPos) -> Option<BlockState> {
+        let lx = u32::try_from(pos.x).ok()?;
+        let (start, end) = self.wire_bounds();
+        if !(start..end).contains(&lx) {
+            return None;
+        }
         match pos.y {
             0 => Some(chain_block()),
-            1 => self.wires.get(usize::try_from(pos.x).ok()?).cloned(),
+            1 => Some(self.wire(lx == start, lx + 1 == end)),
             _ => None,
         }
     }
 
     fn size(&self) -> BlockSize {
-        BlockSize::new(self.wires.len() as u32, 3, 1)
+        BlockSize::new(self.width, 3, 1)
     }
 
-    /// The chain under the bridge and every wire it can draw.
+    /// The blocks a turn can draw: its chain and every wire column.
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
         out.insert(chain_block());
-        out.extend(self.wires.iter().cloned());
+        let (start, end) = self.wire_bounds();
+        for lx in start..end {
+            out.insert(self.wire(lx == start, lx + 1 == end));
+        }
     }
 }
 
@@ -677,21 +777,16 @@ impl SliceTemplate {
             _ => Self::rep(delay, south),
         }
     }
-}
 
-impl Layout for SliceTemplate {
-    fn block_at(&self, pos: BlockPos) -> Option<BlockState> {
-        let (x, y) = (pos.x, pos.y);
+    fn column(&self, x: i32) -> Option<[Option<BlockState>; 3]> {
         if !(0..3).contains(&x) {
             return None;
         }
-        let y = usize::try_from(y).ok()?;
         let side = |east: bool| if east { x } else { 2 - x };
         let air = || BlockState::AIR;
         let chain = || Some(chain_block());
         let base = |mid: Option<BlockState>| [chain(), mid, None];
         let spine = |top: Option<BlockState>| [chain(), chain(), top];
-        let at = |col: [Option<BlockState>; 3]| col.into_iter().nth(y).flatten();
         if let Ramp {
             note,
             entry_east,
@@ -720,7 +815,7 @@ impl Layout for SliceTemplate {
                 2 => base(Some(side_wire)),
                 _ => spine(top),
             };
-            return at(col);
+            return Some(col);
         }
         if let LoopMid {
             entry_lane,
@@ -735,7 +830,7 @@ impl Layout for SliceTemplate {
                 2 => Self::lane(entry_lane, south_bound),
                 _ => Self::rep(center_delay, !south_bound),
             };
-            return at(base(Some(mid)));
+            return Some(base(Some(mid)));
         }
         if let LoopTurn {
             delay,
@@ -750,7 +845,7 @@ impl Layout for SliceTemplate {
                 1 => target(),
                 _ => Self::rep(delay, south_bound),
             };
-            return at(base(Some(mid)));
+            return Some(base(Some(mid)));
         }
         let col = match (*self, x) {
             (WireNotes { notes }, 0) => Self::note_col(notes[0], air),
@@ -762,91 +857,23 @@ impl Layout for SliceTemplate {
             (Repeater { delay, south_bound }, 1) => base(Some(Self::rep(delay, south_bound))),
             _ => return None,
         };
-        at(col)
+        Some(col)
+    }
+}
+
+impl Layout for SliceTemplate {
+    fn block_at(&self, pos: BlockPos) -> Option<BlockState> {
+        let y = usize::try_from(pos.y).ok()?;
+        self.column(pos.x)?.into_iter().nth(y).flatten()
     }
 
     fn size(&self) -> BlockSize {
         BlockSize::new(3, 3, 1)
     }
 
-    /// Every block this slice can return, plus its stored tones' note blocks.
+    /// Every block this slice can return, including its stored tones' blocks.
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
-        out.insert(chain_block());
-        match *self {
-            WireNotes { .. } => {
-                out.insert(Self::wire(false, true, [Idle, Idle, Side, Side]));
-            }
-            SinkNotes { .. } => {}
-            Repeater { delay, south_bound } => {
-                out.insert(Self::rep(delay, south_bound));
-            }
-            Ramp {
-                note: _,
-                entry_east,
-                up,
-                wire,
-                turn_linked,
-                south_bound,
-            } => {
-                let (east, south) = (entry_east ^ up, south_bound ^ up);
-                if turn_linked || up && !wire {
-                    out.insert(Self::wire(false, true, [Side, Side, Idle, Idle]));
-                } else if up || wire {
-                    out.insert(Self::wire(east, south, [Side, Idle, Idle, Side]));
-                }
-                let back = if turn_linked { Side } else { Idle };
-                let side = if up || wire {
-                    Self::wire(east, south, [Idle, Up, Side, back])
-                } else {
-                    Self::wire(false, true, [Idle, Idle, Side, Side])
-                };
-                out.insert(side);
-            }
-            LoopMid {
-                entry_lane,
-                center_delay,
-                exit_lane,
-                south_bound,
-                ..
-            } => {
-                out.extend([
-                    Self::lane(exit_lane, south_bound),
-                    Self::rep(center_delay, !south_bound),
-                    Self::lane(entry_lane, south_bound),
-                ]);
-            }
-            LoopTurn {
-                delay,
-                entry_east,
-                far,
-                south_bound,
-            } => {
-                let (east, south) = (entry_east ^ far, south_bound ^ far);
-                out.extend([
-                    Self::wire(east, south, [Side, Idle, Side, Idle]),
-                    target(),
-                    Self::rep(delay, south_bound),
-                ]);
-            }
-        }
-        let tones: &[Option<Tone>] = match self {
-            WireNotes { notes } => notes,
-            SinkNotes { notes } => notes,
-            Ramp { note, .. } => std::slice::from_ref(note),
-            Repeater { .. } | LoopMid { .. } | LoopTurn { .. } => &[],
-        };
-        for tone in tones.iter().flatten() {
-            out.insert(inst_block(Some(tone), || BlockState::AIR));
-            out.insert(note_block(Some(tone), || BlockState::AIR));
-        }
-    }
-}
-
-fn slice_link(slice: &SliceTemplate) -> (WireConn, WireConn, bool) {
-    match *slice {
-        Ramp { turn_linked, .. } if turn_linked => (Side, Idle, true),
-        WireNotes { .. } | Ramp { up: true, .. } | Ramp { wire: true, .. } => (Up, Idle, false),
-        Repeater { .. } | LoopMid { .. } => (Side, Idle, false),
-        _ => (Idle, Side, false),
+        let columns = (0..3).filter_map(|x| self.column(x));
+        out.extend(columns.flatten().flatten());
     }
 }

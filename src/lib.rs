@@ -27,6 +27,11 @@ pub mod playable {
     use rsnbs::song::Layer;
     use rsnbs::types::{LayerAnchor, Position, Tick};
 
+    // TODO: Temporary AI implementation; callers should apply layers first so
+    //       Playable only takes final notes. -kemiamu
+
+    // TODO: The constraint is needed, but stream vs item type lacks factual support. -kemiamu
+
     /// The playable items of a written stream, read lazily in order.
     ///
     /// A layout takes only this type, so what a note block can sound is decided

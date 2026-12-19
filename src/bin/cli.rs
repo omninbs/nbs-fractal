@@ -4,18 +4,18 @@ use nbs_fractal::Playable;
 use nbs_fractal::analysis::reuse::{plan_to_tecs, reuse_flow};
 use nbs_fractal::analysis::{BoundedTec, TePlane, TransEqClass};
 use nbs_fractal::layout::cascade::CascadeLayout;
-use nbs_fractal::layout::compact::MultiCompactLayout;
+use nbs_fractal::layout::compact::{MultiCompactLayout, SpreadCompactLayout};
 use nbs_fractal::layout::compose::WithFloorCombinator;
-use nbs_fractal::layout::conveyor::MultiConveyorLayout;
+use nbs_fractal::layout::conveyor::{ConveyorLayout, MultiConveyorLayout};
 use nbs_fractal::layout::fishbone::MultiFishboneLayout;
 use nbs_fractal::layout::linear::{MultiLinearLayout, StackedLinearLayout};
-use nbs_fractal::layout::tapped::TappedLayout;
+use nbs_fractal::layout::tapped::{PlayingLine, TappedLayout};
 use nbs_fractal::layout::torrent::TorrentLayout;
 use nbs_fractal::layout::{Layout, Metadata};
 use rsnbs::note::{Note, NoteStreamExt, Notes, Tone};
 use rsnbs::song::{Layer, Song};
 use rsnbs::types::{Position, Tick, TimeAnchor};
-use std::{collections::BTreeSet, fs::File, num::NonZero, path::Path, str::FromStr};
+use std::{collections::BTreeSet, fmt, fs::File, num::NonZero, path::Path, str::FromStr};
 
 // Cli
 //
@@ -576,8 +576,8 @@ impl FromStr for Rule {
 /// Layout (Tapped): Tapped delay line simulating TEC.
 ///
 /// A direct descriptive structure for the translation equivalence class design:
-/// a tapped delay line controls the repetition pattern, using the Compact layout
-/// as its playing unit.
+/// a tapped delay line controls the repetition pattern, using a compact or
+/// conveyor playing unit.
 #[derive(clap::Args)]
 struct Tapped {
     /// Path to input NBS file
@@ -585,7 +585,7 @@ struct Tapped {
     /// Path to output litematic file
     #[arg(default_value = "out/generated_tapped.litematic")]
     output: String,
-    /// Max columns per row before wrapping (0 = no wrap)
+    /// Max columns or slices per row before wrapping (0 = no wrap)
     #[arg(short, long, default_value_t = 18)]
     wrap: usize,
     /// Block spacing between adjacent tracks (0 = interlocked)
@@ -597,9 +597,22 @@ struct Tapped {
     /// Add a full floor platform below the build
     #[arg(short, long)]
     full_floor: bool,
-    /// Keep every playing line at the base pitch instead of aligning rows
+    /// Keep every playing line at its own pitch instead of aligning rows
     #[arg(long = "no-balance")]
     no_balance: bool,
+    /// Playing unit row style
+    #[arg(long, value_enum, default_value_t)]
+    playing: PlayingUnit,
+}
+
+/// Tapped playing unit row style.
+#[derive(Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+enum PlayingUnit {
+    /// Compact packed rows.
+    #[default]
+    Compact,
+    /// Conveyor slice rows.
+    Conveyor,
 }
 
 impl Tapped {
@@ -625,14 +638,17 @@ impl Tapped {
             .map(restore)
             .collect();
 
-        let layout = TappedLayout::new(
-            tecs.clone(),
-            NonZero::new(self.wrap),
-            self.gap,
-            self.max_gain,
-            self.full_floor,
-            !self.no_balance,
-        );
+        match self.playing {
+            PlayingUnit::Compact => self.run_with::<SpreadCompactLayout>(tecs),
+            PlayingUnit::Conveyor => self.run_with::<ConveyorLayout>(tecs),
+        }
+    }
+
+    fn run_with<L: PlayingLine>(self, tecs: Vec<BoundedTec<Tone>>)
+    where
+        L::Error: fmt::Display,
+    {
+        let layout = self.build::<L>(tecs.clone());
         let whole = layout.size();
         println!(
             "# {}: build={}x{}x{} volume={}",
@@ -643,14 +659,7 @@ impl Tapped {
             whole.volume()
         );
         for (index, tec) in tecs.iter().enumerate() {
-            let alone = TappedLayout::new(
-                [tec.clone()],
-                NonZero::new(self.wrap),
-                self.gap,
-                self.max_gain,
-                self.full_floor,
-                !self.no_balance,
-            );
+            let alone = self.build::<L>([tec.clone()]);
             let size = alone.size();
             println!(
                 "  layer{}: size={}x{}x{} volume={}",
@@ -663,6 +672,27 @@ impl Tapped {
         }
         let description = format!("Tapped from {}", self.input);
         write_schematic(layout, Floor::None, description, &self.output);
+    }
+
+    fn build<L: PlayingLine>(
+        &self,
+        tecs: impl IntoIterator<Item = BoundedTec<Tone>>,
+    ) -> TappedLayout<L>
+    where
+        L::Error: fmt::Display,
+    {
+        TappedLayout::<L>::try_new(
+            tecs,
+            NonZero::new(self.wrap),
+            self.gap,
+            self.max_gain,
+            self.full_floor,
+            !self.no_balance,
+        )
+        .unwrap_or_else(|err| {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        })
     }
 }
 

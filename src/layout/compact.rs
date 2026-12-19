@@ -2,7 +2,8 @@
 
 use super::bamboo::{JointTemplate, State};
 use super::blocks::{Facing, WireConn, chain_block, inst_block, note_block, repeater, wire_state};
-use super::compose::{ClippedCombinator, EvenlyArrangedCombinator, WithFloorCombinator};
+use super::compose::{ClippedCombinator, EvenlyArrangedCombinator};
+use super::compose::{SpreadCombinator, WithFloorCombinator};
 use super::{Events, Layout};
 use crate::{BlockPos, BlockSize, BlockState, Playable, RedStoneTick, forward_layout};
 use rsnbs::note::Tone;
@@ -43,7 +44,7 @@ impl MultiCompactLayout {
 
 forward_layout!(MultiCompactLayout);
 
-// Layout: CompactLayout & RowLayout
+// Layout: CompactLayout, SpreadCompactLayout & RowLayout
 //
 // ++++++++++++============++++++++++++============++++++++++++============
 
@@ -83,6 +84,54 @@ impl CompactLayout {
 }
 
 forward_layout!(CompactLayout);
+
+/// One compact line whose rows are spread across a shared span.
+pub struct SpreadCompactLayout(ClippedCombinator<SpreadCombinator<RowLayout>>);
+
+impl SpreadCompactLayout {
+    /// Lays `rows` over `max_rows` slots `gap` blocks apart.
+    ///
+    /// Each row owns its lattice step plus the two columns it shares with the
+    /// next row, so their turn stems meet across row boundaries. Panics if
+    /// `rows` outnumber `max_rows` or the spread exceeds `BlockPos`.
+    pub fn from_rows(rows: Vec<Row>, max_rows: usize, gap: u32) -> Self {
+        assert!(
+            rows.len() <= max_rows,
+            "compact rows {} exceed max_rows {max_rows}",
+            rows.len()
+        );
+        let pitch = gap.checked_add(2).expect("row pitch exceeds u32");
+        let slots = u32::try_from(max_rows.saturating_sub(1)).expect("row count exceeds u32");
+        let columns = pitch.checked_mul(slots).expect("row spread exceeds u32");
+        let span = BlockPos::new(
+            i32::try_from(columns).expect("row spread exceeds BlockPos"),
+            0,
+            0,
+        );
+        let count = rows.len();
+        let gaps = count.saturating_sub(1);
+        let anchor = |i| SpreadCombinator::<RowLayout>::anchor(i, count, span).x;
+        // A row spans its step plus the two columns it shares with the next.
+        let width = |i: usize| {
+            if gaps == 0 {
+                return columns + 3;
+            }
+            let near = anchor(i.min(gaps - 1));
+            let far = anchor((i + 1).min(gaps));
+            u32::try_from(far - near).expect("row spread exceeds u32") + 2
+        };
+        // Clip the first row's lead so the line starts at the origin.
+        let lead = if count == 0 { 0 } else { width(0) - 3 };
+        let items = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| RowLayout::new(row, width(i)));
+        let spread = SpreadCombinator::new(items, span);
+        let clip = BlockPos::new(i32::try_from(lead).expect("row lead exceeds i32"), 0, 0);
+        Self(ClippedCombinator::new(spread, clip))
+    }
+}
+forward_layout!(SpreadCompactLayout);
 
 /// One row's content before its final width is known.
 pub struct Row {
