@@ -709,6 +709,7 @@ fn write_schematic<L: Layout>(layout: L, floor: Floor, description: String, outp
         name: NAME,
         description: &description,
         author: AUTHOR,
+        minecraft_data_version: 2975,
     };
     ensure_parent(output);
     let file = File::create(output).unwrap();

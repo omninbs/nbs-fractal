@@ -136,6 +136,7 @@ fn sweep_all_panning_and_volume() {
         name: "Note Block Track Schematic",
         description: "Torrent pan/volume audition",
         author: "nbs-fractal",
+        minecraft_data_version: 2975,
     };
     std::fs::create_dir_all("out").ok();
     let file = std::fs::File::create("out/torrent_pan_volume.litematic").unwrap();

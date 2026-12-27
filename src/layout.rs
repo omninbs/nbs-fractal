@@ -8,6 +8,7 @@ pub mod compose;
 pub mod conveyor;
 pub mod copper;
 pub mod fishbone;
+pub mod item_encoder;
 pub mod linear;
 pub mod tap;
 pub mod tapped;
@@ -20,7 +21,7 @@ mod base {
     //! The layout query traits and the primitives they are read with.
 
     use super::litematic::{Metadata, write};
-    use crate::{BlockPos, BlockSize, BlockState};
+    use crate::{BlockEntity, BlockPos, BlockSize, BlockState};
     use std::collections::HashSet;
     use std::io::{self, Write};
 
@@ -120,6 +121,9 @@ mod base {
             }
         }
 
+        /// Appends every block entity this layout carries to `out`.
+        fn block_entities(&self, _out: &mut Vec<BlockEntity>) {}
+
         /// Writes this layout to `sink` as a gzip-compressed litematic projection,
         /// described by `metadata`.
         fn as_litematic<W: Write>(&self, metadata: Metadata, sink: W) -> io::Result<()>
@@ -152,6 +156,10 @@ mod base {
         fn block_palette(&self, out: &mut HashSet<BlockState>) {
             self.as_ref().block_palette(out)
         }
+
+        fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+            self.as_ref().block_entities(out);
+        }
     }
 
     /// Implements [`Layout`] on a wrapper by forwarding every query to one of its
@@ -181,6 +189,10 @@ mod base {
 
                 fn block_palette(&self, out: &mut ::std::collections::HashSet<$crate::BlockState>) {
                     self.$field.block_palette(out)
+                }
+
+                fn block_entities(&self, out: &mut ::std::vec::Vec<$crate::BlockEntity>) {
+                    self.$field.block_entities(out)
                 }
             }
         };
@@ -242,7 +254,7 @@ mod base {
 
         /// The scalar projection onto this mask.
         pub fn dot(self, v: BlockPos) -> i32 {
-            self.0.dot(v)
+            i32::try_from(self.0.dot(v)).expect("mask projection exceeds i32")
         }
     }
 
@@ -285,8 +297,7 @@ mod base {
     /// A layout never spans more cells than a [`BlockPos`] can name, so a span
     /// that does not fit is a bug rather than a runtime condition.
     pub(crate) fn signed(size: BlockSize) -> BlockPos {
-        size.to_declared()
-            .expect("layout size exceeds what a BlockPos can name")
+        BlockPos::try_from(size).expect("layout size exceeds what a BlockPos can name")
     }
 }
 
@@ -415,7 +426,7 @@ mod litematic {
     //! Projection output: metadata and the adapter to the litematica writer.
 
     use super::base::Layout;
-    use crate::{BlockPos, BlockSize, BlockState};
+    use crate::{BlockEntity, BlockPos, BlockSize, BlockState};
     use litematica::task::writer::{self, WriteOptions};
     use std::collections::HashSet;
     use std::io::{self, Write};
@@ -424,10 +435,7 @@ mod litematic {
     //
     // ++++++++++++============++++++++++++============++++++++++++============
 
-    /// Target Minecraft data version written into the file.
-    const MINECRAFT_DATA_VERSION: i32 = 2975;
-
-    /// The metadata of a written projection: its name, description, and author.
+    /// The metadata of a written projection.
     pub struct Metadata<'a> {
         /// Name of the schematic and of its single region.
         pub name: &'a str,
@@ -435,6 +443,8 @@ mod litematic {
         pub description: &'a str,
         /// Author credited in the header.
         pub author: &'a str,
+        /// Target Minecraft data version.
+        pub minecraft_data_version: i32,
     }
 
     /// Writes `layout` to `sink` as a gzip-compressed litematic projection,
@@ -444,7 +454,7 @@ mod litematic {
         metadata: Metadata,
         sink: W,
     ) -> io::Result<()> {
-        let mut options = WriteOptions::new(metadata.name, MINECRAFT_DATA_VERSION);
+        let mut options = WriteOptions::new(metadata.name, metadata.minecraft_data_version);
         options.description = metadata.description.to_owned();
         options.author = metadata.author.to_owned();
         let layout = Adapted { layout };
@@ -473,10 +483,12 @@ mod litematic {
             self.layout.get_block(pos)
         }
 
-        fn block_palette(&self) -> HashSet<BlockState> {
-            let mut out = HashSet::new();
-            self.layout.block_palette(&mut out);
-            out
+        fn block_palette(&self, out: &mut HashSet<BlockState>) {
+            self.layout.block_palette(out);
+        }
+
+        fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+            self.layout.block_entities(out);
         }
     }
 }

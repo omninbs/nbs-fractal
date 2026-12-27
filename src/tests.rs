@@ -555,6 +555,7 @@ fn test_linear_layout() {
         name: "Note Block Track Schematic",
         description: "Linear from source.nbs",
         author: "rustnbs",
+        minecraft_data_version: 2975,
     };
     let file = std::fs::File::create("../rsnbs/fixtures/generated_linear.litematic").unwrap();
     layout.as_litematic(metadata, file).unwrap();

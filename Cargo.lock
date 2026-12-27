@@ -194,9 +194,9 @@ dependencies = [
 
 [[package]]
 name = "litematica"
-version = "0.2.0"
+version = "0.2.4-alpha.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee7a129087e6eb0999a55b0d5a0829d65e7b7d63eba7116b171837f9edde9bc2"
+checksum = "310752a33c2153ce0e9ac7fc67b414bafb9fd1f6061b58d6cd8a4cf50e612ef1"
 dependencies = [
  "flate2",
  "thiserror",

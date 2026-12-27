@@ -53,6 +53,7 @@ fn metadata() -> Metadata<'static> {
         name: NAME,
         description: "Equivalence",
         author: "nbs-fractal",
+        minecraft_data_version: 2975,
     }
 }
 

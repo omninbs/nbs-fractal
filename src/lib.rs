@@ -12,7 +12,8 @@ mod tests;
 
 pub mod analysis;
 pub mod layout;
-pub use litematica::knowledge::mc::{BlockPos, BlockSize, BlockState};
+pub use litematica::knowledge::mc::{BlockEntity, BlockPos, BlockSize, BlockState};
+pub use litematica::knowledge::nbt::{Compound, Value};
 pub use playable::{Playable, Sound};
 
 /// Redstone tick (10 t/s).

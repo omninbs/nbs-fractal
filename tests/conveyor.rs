@@ -661,6 +661,7 @@ fn empty_and_litematic_round_trip() {
                 name: "Conveyor Test",
                 description: "Round-trip",
                 author: "nbs-fractal",
+                minecraft_data_version: 2975,
             },
             &mut bytes,
         )

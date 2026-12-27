@@ -138,10 +138,10 @@ impl<L> EvenlyArrangedCombinator<L> {
         let inner = (extent - BlockPos::new(1, 1, 1)).max(BlockPos::ORIGIN);
         let fore = pitch.max(BlockPos::ORIGIN);
         let back = (-pitch).max(BlockPos::ORIGIN);
-        let spacing = pitch.dot(pitch);
+        let spacing = pitch.dot(pitch) as i32;
 
-        let ahead = fore.dot(inner);
-        let behind = back.dot(inner);
+        let ahead = fore.dot(inner) as i32;
+        let behind = back.dot(inner) as i32;
         Self {
             items,
             pitch,
@@ -157,7 +157,7 @@ impl<L> EvenlyArrangedCombinator<L> {
 impl<L: Layout> Layout for EvenlyArrangedCombinator<L> {
     fn block_at(&self, pos: BlockPos) -> Option<BlockState> {
         let local_pos = pos + self.anchor;
-        let offset = self.pitch.dot(local_pos);
+        let offset = self.pitch.dot(local_pos) as i32;
         let top = (offset - self.bias)
             .div_euclid(self.spacing)
             .min(self.items.len() as i32 - 1);
