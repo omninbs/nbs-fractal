@@ -2,7 +2,7 @@
 //! another, and the floor they may stand on.
 
 use super::base::{Axis, Layout, Mask, signed, size_of};
-use crate::{BlockPos, BlockSize, BlockState};
+use crate::{BlockEntity, BlockPos, BlockSize, BlockState};
 use std::collections::HashSet;
 
 // SequencedCombinator
@@ -87,6 +87,18 @@ where
             item.block_palette(out);
         }
     }
+
+    /// Appends every item's block entities shifted into anchor space.
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        for (anchor, item) in &self.items {
+            let start = out.len();
+            item.block_entities(out);
+            let offset = *anchor - self.origin;
+            for entity in &mut out[start..] {
+                entity.pos += offset;
+            }
+        }
+    }
 }
 
 // EvenlyArrangedCombinator
@@ -138,10 +150,10 @@ impl<L> EvenlyArrangedCombinator<L> {
         let inner = (extent - BlockPos::new(1, 1, 1)).max(BlockPos::ORIGIN);
         let fore = pitch.max(BlockPos::ORIGIN);
         let back = (-pitch).max(BlockPos::ORIGIN);
-        let spacing = pitch.dot(pitch) as i32;
+        let spacing = i32::try_from(pitch.dot(pitch)).expect("projection exceeds i32");
 
-        let ahead = fore.dot(inner) as i32;
-        let behind = back.dot(inner) as i32;
+        let ahead = i32::try_from(fore.dot(inner)).expect("projection exceeds i32");
+        let behind = i32::try_from(back.dot(inner)).expect("projection exceeds i32");
         Self {
             items,
             pitch,
@@ -157,7 +169,7 @@ impl<L> EvenlyArrangedCombinator<L> {
 impl<L: Layout> Layout for EvenlyArrangedCombinator<L> {
     fn block_at(&self, pos: BlockPos) -> Option<BlockState> {
         let local_pos = pos + self.anchor;
-        let offset = self.pitch.dot(local_pos) as i32;
+        let offset = i32::try_from(self.pitch.dot(local_pos)).expect("projection exceeds i32");
         let top = (offset - self.bias)
             .div_euclid(self.spacing)
             .min(self.items.len() as i32 - 1);
@@ -175,6 +187,18 @@ impl<L: Layout> Layout for EvenlyArrangedCombinator<L> {
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
         for item in &self.items {
             item.block_palette(out);
+        }
+    }
+
+    /// Appends every item's block entities shifted onto the lattice.
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        for (i, item) in self.items.iter().enumerate() {
+            let start = out.len();
+            item.block_entities(out);
+            let offset = self.pitch * (i as i32) - self.anchor;
+            for entity in &mut out[start..] {
+                entity.pos += offset;
+            }
         }
     }
 }
@@ -296,6 +320,19 @@ impl<L: Layout> Layout for SpreadCombinator<L> {
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
         self.items.iter().for_each(|item| item.block_palette(out));
     }
+
+    /// Appends every item's block entities shifted onto the spread anchors.
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        let count = self.items.len();
+        for (i, item) in self.items.iter().enumerate() {
+            let start = out.len();
+            item.block_entities(out);
+            let offset = Self::anchor(i, count, self.span) - self.origin;
+            for entity in &mut out[start..] {
+                entity.pos += offset;
+            }
+        }
+    }
 }
 
 // OverlaidCombinator
@@ -378,6 +415,26 @@ impl<A: Layout, B: Layout> Layout for OverlaidCombinator<A, B> {
         self.first.1.block_palette(out);
         self.second.1.block_palette(out);
     }
+
+    /// Appends both sub-layouts' block entities at their anchors.
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        let start = out.len();
+        self.first.1.block_entities(out);
+        for entity in &mut out[start..] {
+            entity.pos += self.first.0;
+        }
+        let start = out.len();
+        self.second.1.block_entities(out);
+        for entity in &mut out[start..] {
+            entity.pos += self.second.0;
+        }
+        let mut index = 0;
+        out.retain(|entity| {
+            let keep = index < start || self.first.1.get_block(entity.pos - self.first.0).is_none();
+            index += 1;
+            keep
+        });
+    }
 }
 
 // ReverseCombinator
@@ -430,6 +487,20 @@ impl<L: Layout> Layout for ReverseCombinator<L> {
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
         self.layout.block_palette(out)
     }
+
+    /// Appends the inner block entities mirrored with the layout.
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        let start = out.len();
+        self.layout.block_entities(out);
+        for entity in &mut out[start..] {
+            let pos = entity.pos;
+            entity.pos = BlockPos::new(
+                self.bias.x + self.factor.x * pos.x,
+                self.bias.y + self.factor.y * pos.y,
+                self.bias.z + self.factor.z * pos.z,
+            );
+        }
+    }
 }
 
 // WithFloorCombinator
@@ -472,6 +543,15 @@ impl<L: Layout> Layout for WithFloorCombinator<L> {
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
         self.layout.block_palette(out);
         out.insert(floor_block());
+    }
+
+    /// Appends the inner block entities lifted above the floor.
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        let start = out.len();
+        self.layout.block_entities(out);
+        for entity in &mut out[start..] {
+            entity.pos.y += 1;
+        }
     }
 }
 
@@ -539,6 +619,21 @@ impl<L: Layout> Layout for ClippedCombinator<L> {
     /// The inner palette: clipping only drops cells, it draws no new block.
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
         self.layout.block_palette(out)
+    }
+
+    /// Appends the inner block entities that remain inside the clip.
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        let start = out.len();
+        self.layout.block_entities(out);
+        for entity in &mut out[start..] {
+            entity.pos -= self.anchor;
+        }
+        let mut index = 0;
+        out.retain(|entity| {
+            let keep = index < start || self.size.contains(entity.pos);
+            index += 1;
+            keep
+        });
     }
 }
 
@@ -659,6 +754,17 @@ impl<L: Layout> Layout for ArrangedCombinator<L> {
             layout.block_palette(out);
         }
     }
+
+    /// Appends every band's block entities at that band's anchor.
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        for (layout, anchor) in &self.bands {
+            let start = out.len();
+            layout.block_entities(out);
+            for entity in &mut out[start..] {
+                entity.pos += *anchor;
+            }
+        }
+    }
 }
 
 /// Like [`ArrangedCombinator`], but aligns sub-layouts by their far-edge on cross-axes.
@@ -697,6 +803,10 @@ impl<L: Layout> Layout for EdgeArrangedCombinator<L> {
 
     fn block_palette(&self, out: &mut HashSet<BlockState>) {
         self.0.block_palette(out)
+    }
+
+    fn block_entities(&self, out: &mut Vec<BlockEntity>) {
+        self.0.block_entities(out)
     }
 }
 
